@@ -33,9 +33,17 @@ longer safe. This requires, in the real source:
      The entry check alone leaves a window in which an SD:GET read is
      abandoned and its lock released with the DMA still pending. Neither file
      is host-compilable, so this is pinned statically.
+  8. (#1657) every byte sent from pClkPulseData is 0xFF by construction: the
+     buffer is a coherent file-static array of 10 (CACHE_ALIGN = __COHERENT,
+     so the CPU's fill is what the DMA reads), DRV_SDSPI_Initialize points
+     pClkPulseData at it and fills all MEDIA_INIT_ARRAY_SIZE bytes with 0xFF,
+     MEDIA_INIT_ARRAY_SIZE equals the array size, and that fill is the one
+     write to it (item 6 makes every other use a sent buffer). The value is
+     load-bearing: the same opening byte as 0x00 left the card undetected
+     (111 of 111 reads failed with the radio off, bench 2026-12-30).
 
 Usage: check_1337_cancel_queued.py [--spi-c F] [--spi-h F] [--iface F] [--sdspi F]
-                                   [--scpi F] [--sdmgr F]
+                                   [--scpi F] [--sdmgr F] [--local F]
        check_1337_cancel_queued.py --self-test
 """
 import argparse
@@ -52,6 +60,7 @@ SPI_C = os.path.join(CFG, "spi", "src", "drv_spi.c")
 SPI_H = os.path.join(CFG, "spi", "drv_spi.h")
 IFACE = os.path.join(CFG, "sdspi", "src", "drv_sdspi_driver_interface.c")
 SDSPI = os.path.join(CFG, "sdspi", "src", "drv_sdspi.c")
+LOCAL = os.path.join(CFG, "sdspi", "src", "drv_sdspi_local.h")
 SRC = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src")
 SCPI = os.path.join(SRC, "services", "SCPI", "SCPIInterface.c")
 SDMGR = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.c")
@@ -289,6 +298,31 @@ def check_repartition_recheck(scpi, sdmgr):
     return errs
 
 
+PULSE_DECL = "static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData [DRV_SDSPI_INSTANCES_NUMBER][10];"
+PULSE_PTR = "dObj->pClkPulseData = &gDrvSDSPIClkPulseData[drvIndex][0];"
+PULSE_FILL = "for (i = 0; i < MEDIA_INIT_ARRAY_SIZE; i++) { dObj->pClkPulseData[i] = 0xFF; }"
+
+
+def check_pulse_value(sdspi, local):
+    """Item 8: the bytes sent from pClkPulseData are 0xFF, set once at init."""
+    errs = []
+    m = re.sub(r"\s+", " ", code(sdspi))
+    if m.count(PULSE_DECL) != 1 or len(re.findall(r"\bgDrvSDSPIClkPulseData\s*\[", m)) != 2:
+        errs.append("drv_sdspi.c: gDrvSDSPIClkPulseData is not one coherent (CACHE_ALIGN) uint8_t [..][10] array")
+    init = m.find("SYS_MODULE_OBJ DRV_SDSPI_Initialize (")
+    ptr, fill = m.find(PULSE_PTR), m.find(PULSE_FILL)
+    if init < 0 or ptr < init or fill < ptr or m.count(PULSE_PTR) != 1 or m.count(PULSE_FILL) != 1:
+        errs.append("drv_sdspi.c: DRV_SDSPI_Initialize no longer points pClkPulseData at the array and then "
+                    "fills all MEDIA_INIT_ARRAY_SIZE bytes with 0xFF")
+    writes = re.findall(r"pClkPulseData\s*\[[^]]*\]\s*=(?!=)", m)
+    if len(writes) != 1:
+        errs.append("drv_sdspi.c: pClkPulseData is written %d times; the 0xFF fill must be the only write" % len(writes))
+    n = re.search(r"^\s*#define\s+MEDIA_INIT_ARRAY_SIZE\s+\(\s*(\d+)U?\s*\)", local, re.M)
+    if not n or int(n.group(1)) != 10:
+        errs.append("drv_sdspi_local.h: MEDIA_INIT_ARRAY_SIZE is not 10, the size of gDrvSDSPIClkPulseData")
+    return errs
+
+
 def read(p):
     with open(p, encoding="utf-8", errors="replace", newline="") as f:
         return f.read().replace("\r\n", "\n")
@@ -389,7 +423,36 @@ def self_test():
         elif not check_repartition_recheck(msc, msm):
             print("SELF-TEST: mutant '%s' PASSED the check" % label)
             bad += 1
-    n = len(mutants) + len(rmutants)
+    lo = read(LOCAL)
+    if check_pulse_value(d, lo):
+        print("SELF-TEST: the real SD driver sources already fail item 8; fix them first")
+        return 1
+    loop = "for (i = 0; i < MEDIA_INIT_ARRAY_SIZE; i++)"
+    pmutants = [
+        ("opening byte is 0x00 (#1657 bench arm D2z)",
+         d.replace("dObj->pClkPulseData[i] = 0xFF;", "dObj->pClkPulseData[i] = 0x00;"), lo),
+        ("opening byte is 0xFE", d.replace("dObj->pClkPulseData[i] = 0xFF;", "dObj->pClkPulseData[i] = 0xFE;"), lo),
+        ("fill skips byte 0, the one the phase byte sends",
+         d.replace(loop, "for (i = 1; i < MEDIA_INIT_ARRAY_SIZE; i++)"), lo),
+        ("fill covers only byte 0, the 80 start clocks send zeros",
+         d.replace(loop, "for (i = 0; i < 1U; i++)"), lo),
+        ("buffer not coherent (the DMA could read stale cache)",
+         d.replace("static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData", "static uint8_t gDrvSDSPIClkPulseData"), lo),
+        ("fill only in a comment", d.replace(loop, "/* " + loop + " */ if (false)"), lo),
+        ("a second write after the fill", d.replace(
+            "dObj->pClkPulseData[i] = 0xFF;\n    }\n", "dObj->pClkPulseData[i] = 0xFF;\n    }\n    dObj->pClkPulseData[0] = 0U;\n", 1), lo),
+        ("fill length larger than the array", d, lo.replace(
+            "#define MEDIA_INIT_ARRAY_SIZE                           (10U)",
+            "#define MEDIA_INIT_ARRAY_SIZE                           (12U)")),
+    ]
+    for label, md, mlo in pmutants:
+        if (md, mlo) == (d, lo):
+            print("SELF-TEST: mutant '%s' did not apply (anchor stale)" % label)
+            bad += 1
+        elif not check_pulse_value(md, mlo):
+            print("SELF-TEST: mutant '%s' PASSED the check" % label)
+            bad += 1
+    n = len(mutants) + len(rmutants) + len(pmutants)
     print("self-test: %d mutants, %d not caught" % (n, bad))
     return 1 if bad else 0
 
@@ -402,12 +465,14 @@ def main():
     ap.add_argument("--sdspi", default=SDSPI)
     ap.add_argument("--scpi", default=SCPI)
     ap.add_argument("--sdmgr", default=SDMGR)
+    ap.add_argument("--local", default=LOCAL)
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     errs = check(read(a.spi_c), read(a.spi_h), read(a.iface), read(a.sdspi))
     errs += check_repartition_recheck(read(a.scpi), read(a.sdmgr))
+    errs += check_pulse_value(read(a.sdspi), read(a.local))
     for e in errs:
         print("check_1337_cancel_queued: " + e)
     if not errs:
