@@ -3020,7 +3020,14 @@ static void lDRV_SDSPI_BufferIOTasks
                 if (dObj->cmdResponse.response1.byte == 0x00U)
                 {
                     dObj->timerFlag = false;
-                    dObj->taskBufferIOState = DRV_SDSPI_TASK_RD_SRT_TKN;
+                    /* #1799: the command FSM clocks one byte after R1
+                     * (DRV_SDSPI_SEND_8_CLOCKS) into pCmdResp[0] and does not
+                     * look at it. A card may send the start token right there,
+                     * and the token wait would then take a later 0xFE in the
+                     * data for it and return a shifted block as good. Nothing
+                     * writes pCmdResp between that read and here. */
+                    dObj->taskBufferIOState = (dObj->pCmdResp[0] == DRV_SDSPI_DATA_START_TOKEN) ?
+                            DRV_SDSPI_TASK_READ_DATA : DRV_SDSPI_TASK_RD_SRT_TKN;
                 }
                 else
                 {
