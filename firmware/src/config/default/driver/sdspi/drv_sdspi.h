@@ -1038,7 +1038,8 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    ringKind as above and ringR1, this command's R1 ('F' 0xFF, 'C' 0x00) or
    0x00 for 'X', 'W' and 'A'. wrR1[] holds the R1 of the last
    writes (CMD24/CMD25) refused with a nonzero R1, oldest first.
-   csTrailTimeouts: clocks after CS rise that timed out. A snapshot is taken in
+   csTrailTimeouts: clocks with the card deselected that timed out (after an
+   unlock, #1262, or opening an exclusive phase, #1657). A snapshot is taken in
    the critical section a poll is counted in, so it is never half a poll. */
 #define DRV_SDSPI_DETECT_RING_LEN 8U
 typedef struct

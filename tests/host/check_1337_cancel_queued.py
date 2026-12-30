@@ -19,7 +19,8 @@ longer safe. This requires, in the real source:
   4. the unlinked entry is freed (IS_FREE, inUse false, next NULL);
   5. DRV_SDSPI_AbortedXferRecord in drv_sdspi_driver_interface.c calls it;
   6. (decision B) the one submit that runs while a transfer is pending, the
-     MISO-release byte in lDRV_SDSPI_ReleaseHeldCs, sends pClkPulseData through
+     MISO-release byte in lDRV_SDSPI_ReleaseHeldCs (sent, like the byte that
+     opens a phase since #1657, by lDRV_SDSPI_ClockDeselected), sends pClkPulseData through
      DRV_SPI_WriteTransferAddNoCs (no chip select) after raising the SD CS, and
      pClkPulseData is never anything but SENT anywhere in the SD driver: every
      use is its initialisation or the buffer argument of a write. So a late
@@ -86,10 +87,58 @@ def check_release_byte(sdspi, iface):
     if re.search(r"\bgDrvSDSPIClkPulseData\b", re.sub(r"dObj->pClkPulseData\s*=\s*&gDrvSDSPIClkPulseData", "",
                                                      code(sdspi)).split("static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData", 1)[-1]):
         errs.append("drv_sdspi.c: gDrvSDSPIClkPulseData is used directly, not only through pClkPulseData")
+    # #1657: the byte itself is sent by lDRV_SDSPI_ClockDeselected, which the
+    # release (end of a phase) and DRV_SDSPI_SPIExclusiveAccess (start of a
+    # phase) both call; each caller checks DRV_SDSPI_SubmitRefused first.
+    hlp, why = body_of(iface, "static void lDRV_SDSPI_ClockDeselected(")
+    if hlp is None:
+        errs.append("no single lDRV_SDSPI_ClockDeselected (%s)" % why)
+        return errs
+    hb = re.sub(r"\s+", " ", code(hlp))
+    add = hb.find("DRV_SPI_WriteTransferAddNoCs(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h)")
+    hpin = hb.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
+    if add < 0:
+        errs.append("lDRV_SDSPI_ClockDeselected no longer sends one pClkPulseData byte with no chip select")
+    if hpin < 0 or (add >= 0 and hpin > add):
+        errs.append("lDRV_SDSPI_ClockDeselected does not raise the SD chip select before the byte")
+    if len(re.findall(r"TransferAdd\w*\(", hb)) != 1:
+        errs.append("lDRV_SDSPI_ClockDeselected submits something besides the byte")
+    calls = re.findall(r"\blDRV_SDSPI_ClockDeselected\s*\(", code(iface))
+    if len(calls) != 3:   # the definition and its two callers
+        errs.append("lDRV_SDSPI_ClockDeselected: expected 2 callers, found %d" % (len(calls) - 1))
     rel, why = body_of(iface, "static void lDRV_SDSPI_ReleaseHeldCs(")
     if rel is None:
         errs.append("no single lDRV_SDSPI_ReleaseHeldCs (%s)" % why)
         return errs
+    r = re.sub(r"\s+", " ", code(rel))
+    pin = r.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
+    refused = r.find("DRV_SDSPI_SubmitRefused(dObj)")
+    call = r.find("lDRV_SDSPI_ClockDeselected(dObj,")
+    if call < 0:
+        errs.append("lDRV_SDSPI_ReleaseHeldCs no longer sends the release byte")
+    if pin < 0 or (refused >= 0 and pin > refused):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs does not raise the SD chip select before its skips")
+    if refused < 0 or (call >= 0 and refused > call):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs does not check DRV_SDSPI_SubmitRefused before the release byte")
+    if re.findall(r"TransferAdd\w*\(", r):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs submits something besides the release byte")
+    ex, why = body_of(iface, "bool DRV_SDSPI_SPIExclusiveAccess(")
+    if ex is None:
+        errs.append("no single DRV_SDSPI_SPIExclusiveAccess (%s)" % why)
+        return errs
+    e = re.sub(r"\s+", " ", code(ex))
+    ecall = e.find("lDRV_SDSPI_ClockDeselected(dObj,")
+    if ecall < 0:
+        errs.append("DRV_SDSPI_SPIExclusiveAccess no longer opens a phase with the deselected byte")
+    else:
+        cond = e[e.rfind("if (", 0, ecall):ecall]
+        for need in ("dObj->csLockDepth == 0U",
+                     "dObj->spiTransferStatus != DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS",
+                     "!DRV_SPI_ClientHasPending(dObj->spiDrvHandle)",
+                     "!DRV_SDSPI_SubmitRefused(dObj)"):
+            if need not in cond:
+                errs.append("DRV_SDSPI_SPIExclusiveAccess: the phase-opening byte is not guarded by %s" % need)
+    return errs
     r = re.sub(r"\s+", " ", code(rel))
     pin = r.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
     refused = r.find("DRV_SDSPI_SubmitRefused(dObj)")
@@ -282,6 +331,17 @@ def self_test():
             "    if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)"), d),
         ("release byte not refused while pending", c, h, i.replace(
             "    if (DRV_SDSPI_SubmitRefused(dObj))   /* #1337 */\n    {\n        DRV_SDSPI_TEST_HOOK_REFUSED(1);\n        return;\n    }\n", ""), d),
+        ("phase byte not refused while pending", c, h, i.replace(
+            " &&\n                !DRV_SDSPI_SubmitRefused(dObj))", ")"), d),
+        ("phase byte with an SD transfer queued", c, h, i.replace(
+            "                !DRV_SPI_ClientHasPending(dObj->spiDrvHandle) &&\n", ""), d),
+        ("phase byte at every nesting depth", c, h, i.replace(
+            "if (ok && (dObj->csLockDepth == 0U) &&", "if (ok &&"), d),
+        ("phase byte dropped", c, h, i.replace(
+            "            lDRV_SDSPI_ClockDeselected(dObj, (SYS_TIME_CPU_CLOCK_FREQUENCY / 2U) / 200U);   /* 5 ms */\n", ""), d),
+        ("helper byte before the CS rises", c, h, i.replace(
+            "    SYS_PORT_PinSet(dObj->chipSelectPin);\n    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;\n    DRV_SPI_WriteTransferAddNoCs",
+            "    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;\n    DRV_SPI_WriteTransferAddNoCs"), d),
         ("pClkPulseData received into", c, h, i, d.replace(
             "if (DRV_SDSPI_SPIWrite(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)",
             "if (DRV_SDSPI_SPIRead(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)", 1)),

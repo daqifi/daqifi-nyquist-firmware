@@ -633,6 +633,11 @@ static unsigned gNoCsClocked, gNoCsWhileSelected;
 static bool gMisoDriven;
 static unsigned gUnlockMisoDriven;
 static unsigned gHoldWithPending;   /* holds taken with transfers still queued */
+/* #1657: exclusive phases opened (SD lock taken at depth 0), and phases in
+ * which the card was selected before a no-CS clock with CS high completed in
+ * that phase. */
+static bool gPhaseClocked;
+static unsigned gPhasesOpened, gSelectedBeforePhaseClock;
 
 void SYS_PORT_PinSet(SYS_PORT_PIN pin)
 {
@@ -650,6 +655,11 @@ void SYS_PORT_PinClear(SYS_PORT_PIN pin)
 {
     if (pin == SD_CS)
     {
+        if ((gLockDepth > 0U) && !gPhaseClocked)
+        {
+            gSelectedBeforePhaseClock++;
+            gPhaseClocked = true;   /* one count per phase */
+        }
         gCsHigh = false;
     }
 }
@@ -801,6 +811,10 @@ static struct {
     unsigned skip;   /* matches to let through first */
     unsigned times;  /* matches that take the action; 0 means 1 */
     bool exceptResync; /* never match a transfer the resync submits */
+    bool exceptNoCs;   /* #1657: never match a no-CS clock (a phase's opening
+                        * or closing byte), so "the next transfer" is the
+                        * phase's own first transfer */
+    bool onlyNoCs;     /* #1657: match only a no-CS clock */
     unsigned partial;  /* FAULT_PARTIAL: bytes delivered */
 } gFault;
 
@@ -911,6 +925,8 @@ bool DRV_SPI_Lock(DRV_HANDLE h, bool lock)
         {
             gLockSince = gNowMs;
             gCsRisesThisLock = 0U;
+            gPhaseClocked = false;
+            gPhasesOpened++;
         }
         gLockDepth++;
         return true;
@@ -1042,7 +1058,9 @@ static void spiAdd(bool isRead, void* buf, size_t n, DRV_SPI_TRANSFER_HANDLE* ou
             ((gFault.len < 0) || ((size_t)gFault.len == n)) &&
             ((gFault.firstByte < 0) || (!isRead && (((uint8_t*)buf)[0] == (uint8_t)gFault.firstByte))) &&
             ((gFault.afterCmd < 0) || (gFault.afterCmd == gLastFrameCmd)) &&
-            !(gFault.exceptResync && test1217_InResync()))
+            !(gFault.exceptResync && test1217_InResync()) &&
+            !(gFault.exceptNoCs && noCs) &&
+            !(gFault.onlyNoCs && !noCs))
     {
         if (gFault.skip > 0U)
         {
@@ -1241,6 +1259,10 @@ static void spiComplete(Xfer* x)
     }
     if (x->noCs)
     {
+        if (gCsHigh && !x->foreign)
+        {
+            gPhaseClocked = true;
+        }
         gMisoDriven = false;
         gNoCsClocked++;
         if (!gCsHigh)
@@ -1496,6 +1518,8 @@ static void resetAll(void)
     gMisoDriven = false;
     gUnlockMisoDriven = 0U;
     gHoldWithPending = 0U;
+    gPhaseClocked = false;
+    gPhasesOpened = gSelectedBeforePhaseClock = 0U;
     gLastEvent = -1;
     gEventsSeen = 0U;
     gTest1217LogE = 0U;
@@ -3310,6 +3334,7 @@ TEST(resync_with_a_lost_completion_fails_and_retries)
     gFault.firstByte = -1;
     gFault.afterCmd = -1;
     gFault.exceptResync = false; /* abandonBeforeToken set it: this test loses a RESYNC transfer */
+    gFault.exceptNoCs = true;    /* the resync's own transfer, not its phase's opening clock */
     gLockMaxHeld = 0U;
     ASSERT_EQ(writeBlocks(56U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
     ASSERT_TRUE(gCsHigh);
@@ -4171,6 +4196,7 @@ TEST(a_write_that_fails_before_its_payload_does_not_inherit_the_previous_0xffff_
     gFault.len = 1;
     gFault.afterCmd = 24;
     gFault.exceptResync = true;
+    gFault.exceptNoCs = true;   /* the start token, not a phase's opening clock */
     ASSERT_EQ(writeBlocks(41U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
     ASSERT_EQ(gFault.action, FAULT_NONE); /* the premise: the start token's write was refused */
     ASSERT_TRUE(sectorIs(41U, data));
@@ -5118,6 +5144,87 @@ static int readN(uint32_t lba, uint8_t* buf, uint32_t n)
     return gLastEvent;
 }
 
+/* #1657: every exclusive phase opens with one 0xFF clocked while the card is
+ * deselected, before the card is selected in that phase: card init, writes
+ * (single and multi-block), a read, and detect polls, with WiFi traffic on the
+ * shared clock in between. The skips (an SD transfer still queued or an
+ * aborted one pending) are not reached here. Fails on 8a962c7e, where only the
+ * end of a phase is clocked. */
+TEST(every_sd_phase_opens_with_a_deselected_clock)
+{
+    uint8_t data[BLOCK * 4U];
+    uint8_t back[BLOCK];
+
+    resetAll();
+    startDriver();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    const unsigned initPhases = gPhasesOpened;
+    fill(data, sizeof(data), 0x57U);
+    ASSERT_EQ(writeBlocks(30U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    wincTraffic(37U);
+    ASSERT_EQ(writeBlocks(31U, data, 4U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    wincTraffic(5U);
+    card.readModel = true;
+    card.readTokenAfter = 0U;
+    ASSERT_EQ(readN(30U, back, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(back, card.sector[30], BLOCK);
+    card.readModel = false;
+    const unsigned beforePolls = gPhasesOpened;
+    passes(3000U);
+    printf("    phases: init %u, requests %u, polls %u; selected before the opening clock: %u\n",
+           initPhases, beforePolls - initPhases, gPhasesOpened - beforePolls,
+           gSelectedBeforePhaseClock);
+    ASSERT_TRUE(initPhases > 0U);
+    ASSERT_TRUE(beforePolls - initPhases >= 3U);
+    ASSERT_TRUE(gPhasesOpened > beforePolls);    /* the polls ran too */
+    ASSERT_EQ(gSelectedBeforePhaseClock, 0);
+    ASSERT_EQ(gNoCsWhileSelected, 0);
+    assertCardHealthy(36U);
+}
+
+/* #1657: the phase-opening clock's completion is lost (a DMA completion that
+ * never arrives). The wait gives up after its limit, the handle goes to the
+ * abort ring and SdCsTrailTimeouts counts it; the request in that phase is
+ * refused rather than run behind a transfer that may still land, the card is
+ * left deselected and the lock free, and once the lost transfer lands the bus
+ * works again. Armed with nothing open, so the first no-CS clock is an opening
+ * one. */
+TEST(lost_phase_opening_clock_is_bounded_counted_and_recovered)
+{
+    uint8_t data[BLOCK];
+    DRV_SDSPI_DETECT_STATS before;
+    DRV_SDSPI_DETECT_STATS after;
+
+    bootCard();
+    passes(5U);
+    ASSERT_EQ(gQueueCount, 0);
+    ASSERT_EQ(gLockDepth, 0);
+    DRV_SDSPI_GetDetectStats(0, &before);
+    fill(data, sizeof(data), 0x16U);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = -1;
+    gFault.len = 1;
+    gFault.firstByte = -1;
+    gFault.afterCmd = -1;
+    gFault.onlyNoCs = true;
+    gLockMaxHeld = 0U;
+    ASSERT_EQ(writeBlocks(20U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);   /* the premise: an opening clock was lost */
+    DRV_SDSPI_GetDetectStats(0, &after);
+    ASSERT_EQ(after.csTrailTimeouts - before.csTrailTimeouts, 1);
+    ASSERT_TRUE(logged("deselected clock timed out", NULL));
+    ASSERT_FALSE(sectorIs(20U, data));
+    ASSERT_TRUE(gCsHigh);
+    ASSERT_EQ(gLockDepth, 0);
+    ASSERT_TRUE(gLockMaxHeld <= 1100U);
+    spiLateCompletion();
+    passes(200U);
+    assertRefusedAfterLanding(21U);
+    ASSERT_EQ(writeBlocks(20U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(20U, data));
+    assertCardHealthy(22U);
+}
+
 static void tokenAt(int distance)
 {
     static uint8_t buf[BLOCK];
@@ -5329,6 +5436,8 @@ int main(void)
     RUN(read_stale_start_token_in_the_response_buffer_is_not_taken);
     RUN(multi_block_read_token_straight_after_r1_returns_the_right_blocks);
     RUN(read_on_a_byte_addressed_card_returns_the_addressed_blocks);
+    RUN(every_sd_phase_opens_with_a_deselected_clock);
+    RUN(lost_phase_opening_clock_is_bounded_counted_and_recovered);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }
