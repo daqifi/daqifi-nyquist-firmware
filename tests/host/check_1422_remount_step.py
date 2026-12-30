@@ -243,7 +243,7 @@ def wiring(code):
     if "gSDCardData.remountWaiting = false;" not in init:
         problems.append("W4: INIT does not clear remountWaiting")
     # W5
-    if not re.search(r"\} else \{ gSDCardData\.remountWaiting = false; FATFS \*fs",
+    if not re.search(r"\} else \{ gSDCardData\.remountWaiting = false; uint8_t fsType",  # #1797: the file-system check after it
                      flat):
         problems.append("W5: a successful mount does not clear remountWaiting")
     return problems

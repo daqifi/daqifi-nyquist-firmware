@@ -731,6 +731,31 @@ int FATFS_getfree (
 }
 
 /*-----------------------------------------------------------------------*/
+/* DAQiFi patch (#1797), NOT MCC output -- see docs/BUILD_AND_TOOLCHAIN.md */
+/* "Behavioural Patches to Vendored Third-Party Sources".                */
+/*                                                                       */
+/* The file system type f_mount() found when it mounted the volume:      */
+/* FS_FAT12/FS_FAT16/FS_FAT32, or 0 when the volume is not mounted or    */
+/* holds no file system FatFs supports. FATFS_mount() mounts at once      */
+/* (opt = 1), and mount_volume() clears fs_type before it probes and sets */
+/* it only on success, so FR_NO_FILESYSTEM (no FAT, or exFAT with         */
+/* FF_FS_EXFAT 0) leaves 0. No disk access: asking f_getfree() for the    */
+/* type instead reads the whole FAT when FSInfo holds no valid count.     */
+/* Same caller rule as FATFS_getfree_cached() below.                      */
+/*-----------------------------------------------------------------------*/
+
+uint8_t FATFS_fs_type (
+    uint8_t vol             /* Volume index, as FATFS_mount() takes it */
+)
+{
+    if ((vol >= (uint8_t)SYS_FS_VOLUME_NUMBER) || (FATFSVolume[vol].inUse == false))
+    {
+        return 0U;
+    }
+    return FATFSVolume[vol].volObj.fs_type;
+}
+
+/*-----------------------------------------------------------------------*/
 /* DAQiFi patch (#1167), NOT MCC output -- see docs/BUILD_AND_TOOLCHAIN.md */
 /* "Behavioural Patches to Vendored Third-Party Sources".                */
 /*                                                                       */
