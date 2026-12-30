@@ -4910,7 +4910,9 @@ FRESULT f_getfree (
 /* Write back what a mounted volume holds only in RAM, as f_sync does for */
 /* a file. After an f_getfree() scan that is the FAT32 FSInfo free count: */
 /* sync_fs writes it only when fsi_flag == 1, so a valid count, FAT16 or  */
-/* a volume without FSInfo writes nothing.                                */
+/* a volume without FSInfo writes nothing. Takes no lock, unlike the f_* */
+/* API: FF_FS_REENTRANT is 0, so FatFs has none either; the caller must  */
+/* be the task that does the volume's file I/O (the SD task).            */
 /*-----------------------------------------------------------------------*/
 FRESULT f_syncvol (BYTE vol)
 {
