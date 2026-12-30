@@ -514,6 +514,43 @@ bool DRV_SDSPI_SPISpeedSetup(
     None
 */
 
+/* #1255, #1262, #1657: deselect the card and clock one 0xFF with no CS, then
+ * wait for it, up to limitTicks of the core timer. Callers have checked that
+ * no SD transfer is in progress and none is refused. On expiry the handle
+ * goes to the abort ring, so its late completion is ignored, and
+ * SdCsTrailTimeouts counts it. */
+static void lDRV_SDSPI_ClockDeselected(DRV_SDSPI_OBJ* const dObj, uint32_t limitTicks)
+{
+    DRV_SPI_TRANSFER_HANDLE h;
+    uint32_t t0;
+
+    SYS_PORT_PinSet(dObj->chipSelectPin);
+    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;
+    DRV_SPI_WriteTransferAddNoCs(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h);
+    dObj->expectedXferHandle = h;
+    if (h == DRV_SPI_TRANSFER_HANDLE_INVALID)
+    {
+        dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
+        return;
+    }
+    t0 = _CP0_GET_COUNT();
+    while ((dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS) &&
+           ((_CP0_GET_COUNT() - t0) < limitTicks))
+    {
+        /* the DMA completion ISR updates spiTransferStatus */
+    }
+    if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)
+    {
+        DRV_SDSPI_AbortedXferRecord(dObj);
+        dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
+        dObj->csTrailTimeouts++;
+        if (dObj->csTrailTimeouts <= 4U)
+        {
+            LOG_E("SD: deselected clock timed out (n=%lu)", (unsigned long)dObj->csTrailTimeouts);
+        }
+    }
+}
+
 /* #1255, #1262: end an exclusive phase (and any held-CS request in it). Raise
  * SD CS, then clock one 0xFF that does not
  * touch CS: the card releases DataOut only on the clock after CS goes high
@@ -540,10 +577,6 @@ bool DRV_SDSPI_SPISpeedSetup(
  * expectedXferHandle for the abort ring, and the caller raises CS itself. */
 static void lDRV_SDSPI_ReleaseHeldCs(DRV_SDSPI_OBJ* const dObj)
 {
-    DRV_SPI_TRANSFER_HANDLE h;
-    uint32_t t0;
-    const uint32_t limit = (SYS_TIME_CPU_CLOCK_FREQUENCY / 2U) / 1000U;   /* 1 ms */
-
     dObj->csHeld = false;
     DRV_SPI_ChipSelectHold(dObj->spiDrvHandle, false);
     SYS_PORT_PinSet(dObj->chipSelectPin);
@@ -556,32 +589,7 @@ static void lDRV_SDSPI_ReleaseHeldCs(DRV_SDSPI_OBJ* const dObj)
         DRV_SDSPI_TEST_HOOK_REFUSED(1);
         return;
     }
-    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;
-    DRV_SPI_WriteTransferAddNoCs(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h);
-    dObj->expectedXferHandle = h;
-    if (h == DRV_SPI_TRANSFER_HANDLE_INVALID)
-    {
-        dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
-    }
-    else
-    {
-        t0 = _CP0_GET_COUNT();
-        while ((dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS) &&
-               ((_CP0_GET_COUNT() - t0) < limit))
-        {
-            /* the DMA completion ISR updates spiTransferStatus */
-        }
-        if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)
-        {
-            DRV_SDSPI_AbortedXferRecord(dObj);
-            dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
-            dObj->csTrailTimeouts++;
-            if (dObj->csTrailTimeouts <= 4U)
-            {
-                LOG_E("SD: MISO-release clock timed out (n=%lu)", (unsigned long)dObj->csTrailTimeouts);
-            }
-        }
-    }
+    lDRV_SDSPI_ClockDeselected(dObj, (SYS_TIME_CPU_CLOCK_FREQUENCY / 2U) / 1000U);   /* 1 ms */
 }
 
 bool DRV_SDSPI_SPIExclusiveAccess(DRV_SDSPI_OBJ* const dObj, bool isExclusive)
@@ -591,6 +599,19 @@ bool DRV_SDSPI_SPIExclusiveAccess(DRV_SDSPI_OBJ* const dObj, bool isExclusive)
     if (isExclusive)
     {
         ok = DRV_SPI_Lock(dObj->spiDrvHandle, true);
+        /* #1657: open every exclusive phase with one clock while the card is
+         * deselected, so the card's first selected clock of the phase does not
+         * follow whatever the bus did since the last SD phase. Same skips as
+         * the release byte, for the same reasons (see below). The limit is 5 ms,
+         * not 1 ms: the lock does not drain the queue, so the byte can wait
+         * behind a WINC transfer that was already in flight. */
+        if (ok && (dObj->csLockDepth == 0U) &&
+                (dObj->spiTransferStatus != DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS) &&
+                !DRV_SPI_ClientHasPending(dObj->spiDrvHandle) &&
+                !DRV_SDSPI_SubmitRefused(dObj))
+        {
+            lDRV_SDSPI_ClockDeselected(dObj, (SYS_TIME_CPU_CLOCK_FREQUENCY / 2U) / 200U);   /* 5 ms */
+        }
         if (ok && (dObj->csLockDepth < 255U))
         {
             dObj->csLockDepth++;

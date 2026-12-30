@@ -19,7 +19,8 @@ longer safe. This requires, in the real source:
   4. the unlinked entry is freed (IS_FREE, inUse false, next NULL);
   5. DRV_SDSPI_AbortedXferRecord in drv_sdspi_driver_interface.c calls it;
   6. (decision B) the one submit that runs while a transfer is pending, the
-     MISO-release byte in lDRV_SDSPI_ReleaseHeldCs, sends pClkPulseData through
+     MISO-release byte in lDRV_SDSPI_ReleaseHeldCs (sent, like the byte that
+     opens a phase since #1657, by lDRV_SDSPI_ClockDeselected), sends pClkPulseData through
      DRV_SPI_WriteTransferAddNoCs (no chip select) after raising the SD CS, and
      pClkPulseData is never anything but SENT anywhere in the SD driver: every
      use is its initialisation or the buffer argument of a write. So a late
@@ -32,9 +33,17 @@ longer safe. This requires, in the real source:
      The entry check alone leaves a window in which an SD:GET read is
      abandoned and its lock released with the DMA still pending. Neither file
      is host-compilable, so this is pinned statically.
+  8. (#1657) every byte sent from pClkPulseData is 0xFF by construction: the
+     buffer is a coherent file-static array of 10 (CACHE_ALIGN = __COHERENT,
+     so the CPU's fill is what the DMA reads), DRV_SDSPI_Initialize points
+     pClkPulseData at it and fills all MEDIA_INIT_ARRAY_SIZE bytes with 0xFF,
+     MEDIA_INIT_ARRAY_SIZE equals the array size, and that fill is the one
+     write to it (item 6 makes every other use a sent buffer). The value is
+     load-bearing: the same opening byte as 0x00 left the card undetected
+     (111 of 111 reads failed with the radio off, bench 2026-12-30).
 
 Usage: check_1337_cancel_queued.py [--spi-c F] [--spi-h F] [--iface F] [--sdspi F]
-                                   [--scpi F] [--sdmgr F]
+                                   [--scpi F] [--sdmgr F] [--local F]
        check_1337_cancel_queued.py --self-test
 """
 import argparse
@@ -51,6 +60,7 @@ SPI_C = os.path.join(CFG, "spi", "src", "drv_spi.c")
 SPI_H = os.path.join(CFG, "spi", "drv_spi.h")
 IFACE = os.path.join(CFG, "sdspi", "src", "drv_sdspi_driver_interface.c")
 SDSPI = os.path.join(CFG, "sdspi", "src", "drv_sdspi.c")
+LOCAL = os.path.join(CFG, "sdspi", "src", "drv_sdspi_local.h")
 SRC = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src")
 SCPI = os.path.join(SRC, "services", "SCPI", "SCPIInterface.c")
 SDMGR = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.c")
@@ -86,10 +96,58 @@ def check_release_byte(sdspi, iface):
     if re.search(r"\bgDrvSDSPIClkPulseData\b", re.sub(r"dObj->pClkPulseData\s*=\s*&gDrvSDSPIClkPulseData", "",
                                                      code(sdspi)).split("static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData", 1)[-1]):
         errs.append("drv_sdspi.c: gDrvSDSPIClkPulseData is used directly, not only through pClkPulseData")
+    # #1657: the byte itself is sent by lDRV_SDSPI_ClockDeselected, which the
+    # release (end of a phase) and DRV_SDSPI_SPIExclusiveAccess (start of a
+    # phase) both call; each caller checks DRV_SDSPI_SubmitRefused first.
+    hlp, why = body_of(iface, "static void lDRV_SDSPI_ClockDeselected(")
+    if hlp is None:
+        errs.append("no single lDRV_SDSPI_ClockDeselected (%s)" % why)
+        return errs
+    hb = re.sub(r"\s+", " ", code(hlp))
+    add = hb.find("DRV_SPI_WriteTransferAddNoCs(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h)")
+    hpin = hb.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
+    if add < 0:
+        errs.append("lDRV_SDSPI_ClockDeselected no longer sends one pClkPulseData byte with no chip select")
+    if hpin < 0 or (add >= 0 and hpin > add):
+        errs.append("lDRV_SDSPI_ClockDeselected does not raise the SD chip select before the byte")
+    if len(re.findall(r"TransferAdd\w*\(", hb)) != 1:
+        errs.append("lDRV_SDSPI_ClockDeselected submits something besides the byte")
+    calls = re.findall(r"\blDRV_SDSPI_ClockDeselected\s*\(", code(iface))
+    if len(calls) != 3:   # the definition and its two callers
+        errs.append("lDRV_SDSPI_ClockDeselected: expected 2 callers, found %d" % (len(calls) - 1))
     rel, why = body_of(iface, "static void lDRV_SDSPI_ReleaseHeldCs(")
     if rel is None:
         errs.append("no single lDRV_SDSPI_ReleaseHeldCs (%s)" % why)
         return errs
+    r = re.sub(r"\s+", " ", code(rel))
+    pin = r.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
+    refused = r.find("DRV_SDSPI_SubmitRefused(dObj)")
+    call = r.find("lDRV_SDSPI_ClockDeselected(dObj,")
+    if call < 0:
+        errs.append("lDRV_SDSPI_ReleaseHeldCs no longer sends the release byte")
+    if pin < 0 or (refused >= 0 and pin > refused):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs does not raise the SD chip select before its skips")
+    if refused < 0 or (call >= 0 and refused > call):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs does not check DRV_SDSPI_SubmitRefused before the release byte")
+    if re.findall(r"TransferAdd\w*\(", r):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs submits something besides the release byte")
+    ex, why = body_of(iface, "bool DRV_SDSPI_SPIExclusiveAccess(")
+    if ex is None:
+        errs.append("no single DRV_SDSPI_SPIExclusiveAccess (%s)" % why)
+        return errs
+    e = re.sub(r"\s+", " ", code(ex))
+    ecall = e.find("lDRV_SDSPI_ClockDeselected(dObj,")
+    if ecall < 0:
+        errs.append("DRV_SDSPI_SPIExclusiveAccess no longer opens a phase with the deselected byte")
+    else:
+        cond = e[e.rfind("if (", 0, ecall):ecall]
+        for need in ("dObj->csLockDepth == 0U",
+                     "dObj->spiTransferStatus != DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS",
+                     "!DRV_SPI_ClientHasPending(dObj->spiDrvHandle)",
+                     "!DRV_SDSPI_SubmitRefused(dObj)"):
+            if need not in cond:
+                errs.append("DRV_SDSPI_SPIExclusiveAccess: the phase-opening byte is not guarded by %s" % need)
+    return errs
     r = re.sub(r"\s+", " ", code(rel))
     pin = r.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
     refused = r.find("DRV_SDSPI_SubmitRefused(dObj)")
@@ -240,6 +298,31 @@ def check_repartition_recheck(scpi, sdmgr):
     return errs
 
 
+PULSE_DECL = "static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData [DRV_SDSPI_INSTANCES_NUMBER][10];"
+PULSE_PTR = "dObj->pClkPulseData = &gDrvSDSPIClkPulseData[drvIndex][0];"
+PULSE_FILL = "for (i = 0; i < MEDIA_INIT_ARRAY_SIZE; i++) { dObj->pClkPulseData[i] = 0xFF; }"
+
+
+def check_pulse_value(sdspi, local):
+    """Item 8: the bytes sent from pClkPulseData are 0xFF, set once at init."""
+    errs = []
+    m = re.sub(r"\s+", " ", code(sdspi))
+    if m.count(PULSE_DECL) != 1 or len(re.findall(r"\bgDrvSDSPIClkPulseData\s*\[", m)) != 2:
+        errs.append("drv_sdspi.c: gDrvSDSPIClkPulseData is not one coherent (CACHE_ALIGN) uint8_t [..][10] array")
+    init = m.find("SYS_MODULE_OBJ DRV_SDSPI_Initialize (")
+    ptr, fill = m.find(PULSE_PTR), m.find(PULSE_FILL)
+    if init < 0 or ptr < init or fill < ptr or m.count(PULSE_PTR) != 1 or m.count(PULSE_FILL) != 1:
+        errs.append("drv_sdspi.c: DRV_SDSPI_Initialize no longer points pClkPulseData at the array and then "
+                    "fills all MEDIA_INIT_ARRAY_SIZE bytes with 0xFF")
+    writes = re.findall(r"pClkPulseData\s*\[[^]]*\]\s*=(?!=)", m)
+    if len(writes) != 1:
+        errs.append("drv_sdspi.c: pClkPulseData is written %d times; the 0xFF fill must be the only write" % len(writes))
+    n = re.search(r"^\s*#define\s+MEDIA_INIT_ARRAY_SIZE\s+\(\s*(\d+)U?\s*\)", local, re.M)
+    if not n or int(n.group(1)) != 10:
+        errs.append("drv_sdspi_local.h: MEDIA_INIT_ARRAY_SIZE is not 10, the size of gDrvSDSPIClkPulseData")
+    return errs
+
+
 def read(p):
     with open(p, encoding="utf-8", errors="replace", newline="") as f:
         return f.read().replace("\r\n", "\n")
@@ -282,6 +365,17 @@ def self_test():
             "    if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)"), d),
         ("release byte not refused while pending", c, h, i.replace(
             "    if (DRV_SDSPI_SubmitRefused(dObj))   /* #1337 */\n    {\n        DRV_SDSPI_TEST_HOOK_REFUSED(1);\n        return;\n    }\n", ""), d),
+        ("phase byte not refused while pending", c, h, i.replace(
+            " &&\n                !DRV_SDSPI_SubmitRefused(dObj))", ")"), d),
+        ("phase byte with an SD transfer queued", c, h, i.replace(
+            "                !DRV_SPI_ClientHasPending(dObj->spiDrvHandle) &&\n", ""), d),
+        ("phase byte at every nesting depth", c, h, i.replace(
+            "if (ok && (dObj->csLockDepth == 0U) &&", "if (ok &&"), d),
+        ("phase byte dropped", c, h, i.replace(
+            "            lDRV_SDSPI_ClockDeselected(dObj, (SYS_TIME_CPU_CLOCK_FREQUENCY / 2U) / 200U);   /* 5 ms */\n", ""), d),
+        ("helper byte before the CS rises", c, h, i.replace(
+            "    SYS_PORT_PinSet(dObj->chipSelectPin);\n    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;\n    DRV_SPI_WriteTransferAddNoCs",
+            "    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;\n    DRV_SPI_WriteTransferAddNoCs"), d),
         ("pClkPulseData received into", c, h, i, d.replace(
             "if (DRV_SDSPI_SPIWrite(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)",
             "if (DRV_SDSPI_SPIRead(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)", 1)),
@@ -329,7 +423,36 @@ def self_test():
         elif not check_repartition_recheck(msc, msm):
             print("SELF-TEST: mutant '%s' PASSED the check" % label)
             bad += 1
-    n = len(mutants) + len(rmutants)
+    lo = read(LOCAL)
+    if check_pulse_value(d, lo):
+        print("SELF-TEST: the real SD driver sources already fail item 8; fix them first")
+        return 1
+    loop = "for (i = 0; i < MEDIA_INIT_ARRAY_SIZE; i++)"
+    pmutants = [
+        ("opening byte is 0x00 (#1657 bench arm D2z)",
+         d.replace("dObj->pClkPulseData[i] = 0xFF;", "dObj->pClkPulseData[i] = 0x00;"), lo),
+        ("opening byte is 0xFE", d.replace("dObj->pClkPulseData[i] = 0xFF;", "dObj->pClkPulseData[i] = 0xFE;"), lo),
+        ("fill skips byte 0, the one the phase byte sends",
+         d.replace(loop, "for (i = 1; i < MEDIA_INIT_ARRAY_SIZE; i++)"), lo),
+        ("fill covers only byte 0, the 80 start clocks send zeros",
+         d.replace(loop, "for (i = 0; i < 1U; i++)"), lo),
+        ("buffer not coherent (the DMA could read stale cache)",
+         d.replace("static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData", "static uint8_t gDrvSDSPIClkPulseData"), lo),
+        ("fill only in a comment", d.replace(loop, "/* " + loop + " */ if (false)"), lo),
+        ("a second write after the fill", d.replace(
+            "dObj->pClkPulseData[i] = 0xFF;\n    }\n", "dObj->pClkPulseData[i] = 0xFF;\n    }\n    dObj->pClkPulseData[0] = 0U;\n", 1), lo),
+        ("fill length larger than the array", d, lo.replace(
+            "#define MEDIA_INIT_ARRAY_SIZE                           (10U)",
+            "#define MEDIA_INIT_ARRAY_SIZE                           (12U)")),
+    ]
+    for label, md, mlo in pmutants:
+        if (md, mlo) == (d, lo):
+            print("SELF-TEST: mutant '%s' did not apply (anchor stale)" % label)
+            bad += 1
+        elif not check_pulse_value(md, mlo):
+            print("SELF-TEST: mutant '%s' PASSED the check" % label)
+            bad += 1
+    n = len(mutants) + len(rmutants) + len(pmutants)
     print("self-test: %d mutants, %d not caught" % (n, bad))
     return 1 if bad else 0
 
@@ -342,12 +465,14 @@ def main():
     ap.add_argument("--sdspi", default=SDSPI)
     ap.add_argument("--scpi", default=SCPI)
     ap.add_argument("--sdmgr", default=SDMGR)
+    ap.add_argument("--local", default=LOCAL)
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     errs = check(read(a.spi_c), read(a.spi_h), read(a.iface), read(a.sdspi))
     errs += check_repartition_recheck(read(a.scpi), read(a.sdmgr))
+    errs += check_pulse_value(read(a.sdspi), read(a.local))
     for e in errs:
         print("check_1337_cancel_queued: " + e)
     if not errs:
