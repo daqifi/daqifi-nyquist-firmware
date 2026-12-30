@@ -130,6 +130,7 @@ static struct {
     unsigned readPos;           /* 0 = the token, 1..512 data, 513..514 CRC */
     uint32_t readLba;
     unsigned readCmds;
+    unsigned readStops;         /* CMD12s that ended a CMD18 (answered R1 0) */
 
     int events[EVENT_LOG];
     unsigned eventCount;
@@ -368,7 +369,10 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
             card.state = card.isMulti ? CARD_WAIT_MULTI : CARD_WAIT_SINGLE;
             break;
         case 12U:
-            card.readActive = false;   /* #1799: ends a CMD18 */
+        {
+            /* #1799: a CMD12 that ends a CMD18 is a legal stop, answered R1 0. */
+            const bool endsRead = card.readActive && card.readMulti;
+            card.readActive = false;
             if (card.state == CARD_MULTI_ERROR)
             {
                 card.state = CARD_READY;
@@ -379,11 +383,17 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
                 cardR1(0x00U);
                 card.busyLeft = (card.cmd12Busy > 0U) ? card.cmd12Busy : card.programBusy;
             }
+            else if (endsRead)
+            {
+                card.readStops++;
+                cardR1(0x00U);
+            }
             else
             {
                 cardR1((uint8_t)(0x04U | idleBit));
             }
             break;
+        }
         default:
             cardR1((uint8_t)(0x04U | idleBit));
             break;
@@ -5169,6 +5179,7 @@ TEST(multi_block_read_token_straight_after_r1_returns_the_right_blocks)
     ASSERT_BYTES(buf + BLOCK, card.sector[23], BLOCK);
     ASSERT_EQ(cmdCount(18), 1U);
     ASSERT_EQ(cmdCount(12), 1U);
+    ASSERT_EQ(card.readStops, 1U);   /* the stop ended the read, not rejected */
 }
 
 int main(void)
