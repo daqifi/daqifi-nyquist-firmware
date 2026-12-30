@@ -22,9 +22,11 @@ Checked, for a stall of several ticks in the middle of a session:
   - each dropped tick is counted once; every tick, dropped or delivered,
     wakes the encoder once (#1570 audit: an encoder that left a set queued
     must still be woken while every slot is queued);
-  - every tick drives and reads the digital port exactly once, and with the
-    port carried in the set (#1570) each delivered set holds its own tick's
-    digital sample;
+  - every delivered tick drives and reads the digital port exactly once, and
+    with the port carried in the set (#1570) each delivered set holds its own
+    tick's digital sample; a dropped tick does not touch the port at all
+    (#1808: walking it cost a dropped tick as much priority-9 time as a
+    delivered one, so an overloaded stream could not shed load);
   - with a test pattern on, the pattern counter advances once per tick.
 
 Usage:  check_1651_stall_replay.py <streaming.c>
@@ -190,9 +192,10 @@ static int run(int ticks, int from, int to, uint32_t pattern, bool inSet) {
             printf("tick %d (%s): %d encoder wake(s), want 1\n",
                    tick, dropped ? "dropped" : "delivered", notifies[tick]); bad = 1;
         }
-        if (dioCalls[tick] != 1) {
-            printf("tick %d (%s): digital port read %d time(s), want 1\n",
-                   tick, dropped ? "dropped" : "delivered", dioCalls[tick]); bad = 1;
+        if (dioCalls[tick] != (dropped ? 0 : 1)) {
+            printf("tick %d (%s): digital port read %d time(s), want %d\n",
+                   tick, dropped ? "dropped" : "delivered", dioCalls[tick],
+                   dropped ? 0 : 1); bad = 1;
         }
         if (inSet && !dropped &&
                 dioSlot[tick] != AInSample_PackDio(0x00FFu, (uint32_t)tick)) {
@@ -290,10 +293,13 @@ def check(src):
     return why if prog is None else run_c(prog)
 
 
-NULL_HEAD = '                 * used to have room for one more set. */\n'
+# The branch marks its tick dropped (#1808) right before the goto.
+NULL_HEAD = ('                 * used to have room for one more set. */\n'
+             '                tickDropped = true;\n')
 NULL_TAIL = NULL_HEAD + '                goto pool_done;\n            }\n'
 WAKE = '        xTaskNotifyGive(gStreamingTaskHandle);\n'
-FALLBACK = '                if (!dioSampled) {\n'
+FALLBACK = '                if (!dioSampled && !tickDropped) {\n'
+DROPPED = '                tickDropped = true;\n'
 MUTANTS = (
     ('the old early continue', NULL_TAIL,
      NULL_HEAD +
@@ -311,10 +317,13 @@ MUTANTS = (
     ('the branch counts the test pattern too', NULL_TAIL,
      NULL_HEAD + '                gTestPatternSampleCount++;\n'
      '                goto pool_done;\n            }\n'),
-    ('a dropped tick skips the digital fallback', FALLBACK,
-     '                if (!dioSampled && pPublicSampleList != NULL) {\n'),
+    ('a dropped tick walks the digital port again (before #1808)', FALLBACK,
+     '                if (!dioSampled) {\n'),
+    ('the dropped tick is never marked (#1808)', DROPPED, ''),
+    ('a delivered tick skips the digital fallback', FALLBACK,
+     '                if (!dioSampled && pPublicSampleList == NULL) {\n'),
     ('a tick that sampled into its set samples again', FALLBACK,
-     '                if (true) {\n'),
+     '                if (!tickDropped) {\n'),
     ('the set is queued without its digital slot',
      '                *AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(',
      '                (void)AInSample_PackDio('),

@@ -276,12 +276,12 @@ S_MUTANTS = [
      '           (gBenchmarkMode != BENCHMARK_PIPELINE);\n',
      '           (gBenchmarkMode == BENCHMARK_PIPELINE);\n'),
     ('the fallback DIO_StreamingSample leaves the PIPELINE skip block',
-     '                if (!dioSampled) {\n'
+     '                if (!dioSampled && !tickDropped) {\n'
      '                    DIO_StreamingSample(&pBoardData->DIOLatest);\n'
      '                }\n'
      '                DioProbe_PulseEnd(4);\n            }\n',
      '                DioProbe_PulseEnd(4);\n            }\n'
-     '            if (!dioSampled) {\n'
+     '            if (!dioSampled && !tickDropped) {\n'
      '                DIO_StreamingSample(&pBoardData->DIOLatest);\n'
      '            }\n'),
     ('the slot is written whatever the session layout',
