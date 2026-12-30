@@ -121,7 +121,8 @@ static struct {
 
     /* #1799: when set, CMD17/CMD18 stream the addressed sectors as a card
      * does: R1, readTokenAfter idle bytes, 0xFE, 512 data bytes, CRC16; for
-     * CMD18 the next block one idle byte later, until CMD12. */
+     * CMD18 the next block one idle byte later, until CMD12.
+     * Covers only reads inside the sector array, ended by their block or by CMD12 (no stuff byte or busy after it). */
     bool readModel;
     unsigned readTokenAfter;    /* idle bytes between R1 and the token */
     bool readActive;            /* a block is being sent */
