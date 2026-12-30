@@ -1161,10 +1161,21 @@ bool DRV_SPI_TransferCancelQueued(DRV_HANDLE h, DRV_SPI_TRANSFER_HANDLE xfer)
     return false;
 }
 
+/* Per client, as drv_spi.c's is (it scans the pool for this client's
+ * handle): a WINC transfer in the queue is not the SD client's. #1657: before,
+ * this counted every client's, so the model never sent the phase-opening
+ * clock with a WINC transfer queued ahead of it. */
 bool DRV_SPI_ClientHasPending(DRV_HANDLE h)
 {
     (void) h;
-    return gQueueCount > 0U;
+    for (unsigned k = 0U; k < gQueueCount; k++)
+    {
+        if (!gQueue[(gQueueHead + k) % SPI_QUEUE].foreign)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* #1657: the detect-poll handover capture is diagnostics only; this model does
@@ -1434,11 +1445,20 @@ static void onEvent(SYS_MEDIA_BLOCK_EVENT event, SYS_MEDIA_BLOCK_COMMAND_HANDLE 
 }
 
 /* One pass of the SD task's loop, about a millisecond apart. */
+/* #1657: when nonzero, the WINC transfer at the head of the queue finishes
+ * once the model clock reaches this time (ms). */
+static uint32_t gForeignDoneAtMs;
+
 static void pass(void)
 {
     DRV_SDSPI_Tasks(0);
     spiRun();
     gNowMs++;
+    if ((gForeignDoneAtMs != 0U) && ((int32_t)(gNowMs - gForeignDoneAtMs) >= 0))
+    {
+        gForeignDoneAtMs = 0U;
+        foreignHeadCompletes();
+    }
     for (uint32_t i = 0U; i < TIMERS; i++)
     {
         if (gTimer[i].live && ((int32_t)(gNowMs - gTimer[i].due) >= 0))
@@ -1520,6 +1540,7 @@ static void resetAll(void)
     gHoldWithPending = 0U;
     gPhaseClocked = false;
     gPhasesOpened = gSelectedBeforePhaseClock = 0U;
+    gForeignDoneAtMs = 0U;
     gLastEvent = -1;
     gEventsSeen = 0U;
     gTest1217LogE = 0U;
@@ -4427,8 +4448,11 @@ TEST(transfer_aborted_while_queued_behind_another_client_is_never_clocked)
     ASSERT_TRUE(sectorIs(45U, data));
     assertCardHealthy(46U);
     /* Every try of the failed write (3 here: the request and its two retries)
-     * was aborted while still queued, and each was removed, never drained. */
-    assertAbortStats(0U, 0U, 3U, 0U, 0U);
+     * was aborted while still queued, and each was removed, never drained.
+     * So was every no-CS clock queued behind the stuck WINC transfer (#1262's
+     * closing byte and #1657's opening byte): 5 more. They count because the
+     * model's DRV_SPI_ClientHasPending is per client, as drv_spi.c's is. */
+    assertAbortStats(0U, 0U, 8U, 0U, 0U);
 }
 
 /* (c) Started at the abort and slow to land (a dead or delayed DMA). On main
@@ -5225,6 +5249,44 @@ TEST(lost_phase_opening_clock_is_bounded_counted_and_recovered)
     assertCardHealthy(22U);
 }
 
+/* #1657: a WINC transfer already in flight when the SD driver takes the bus
+ * outlasts the opening clock's 5 ms limit and then finishes. The opening clock
+ * was still QUEUED behind it, so the abort takes it out of the queue
+ * (DRV_SDSPI_AbortedXferRecord, #1337): nothing is left pending, nothing is
+ * refused, and the request goes ahead behind the WINC transfer exactly as
+ * without the clock. Counted once in SdCsTrailTimeouts. */
+TEST(opening_clock_late_behind_a_slow_winc_transfer_lets_the_request_proceed)
+{
+    uint8_t data[BLOCK];
+    DRV_SDSPI_DETECT_STATS before;
+    DRV_SDSPI_DETECT_STATS after;
+
+    bootCard();
+    passes(5U);
+    ASSERT_EQ(gQueueCount, 0);
+    const DRV_SDSPI_ABORT_STATS a0 = abortStats();
+    DRV_SDSPI_GetDetectStats(0, &before);
+    fill(data, sizeof(data), 0x8BU);
+    foreignStuckHead();
+    gForeignDoneAtMs = gNowMs + 3U;   /* after the opening clock gave up */
+    ASSERT_EQ(writeBlocks(24U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(24U, data));
+    ASSERT_EQ(gForeignDoneAtMs, 0);   /* the premise: the WINC transfer finished */
+    DRV_SDSPI_GetDetectStats(0, &after);
+    const DRV_SDSPI_ABORT_STATS a1 = abortStats();
+    printf("    trail timeouts +%u, dequeued +%u, refused +%u, drains +%u\n",
+           (unsigned)(after.csTrailTimeouts - before.csTrailTimeouts),
+           (unsigned)(a1.dequeued - a0.dequeued), (unsigned)(a1.refused - a0.refused),
+           (unsigned)(a1.drains - a0.drains));
+    ASSERT_EQ(after.csTrailTimeouts - before.csTrailTimeouts, 1);
+    ASSERT_EQ(a1.dequeued - a0.dequeued, 1);
+    ASSERT_EQ(a1.refused - a0.refused, 0);
+    ASSERT_EQ(a1.drains - a0.drains, 0);
+    ASSERT_TRUE(gCsHigh);
+    ASSERT_EQ(gLockDepth, 0);
+    assertCardHealthy(25U);
+}
+
 static void tokenAt(int distance)
 {
     static uint8_t buf[BLOCK];
@@ -5438,6 +5500,7 @@ int main(void)
     RUN(read_on_a_byte_addressed_card_returns_the_addressed_blocks);
     RUN(every_sd_phase_opens_with_a_deselected_clock);
     RUN(lost_phase_opening_clock_is_bounded_counted_and_recovered);
+    RUN(opening_clock_late_behind_a_slow_winc_transfer_lets_the_request_proceed);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }
