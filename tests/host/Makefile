@@ -1106,6 +1106,55 @@ $(FOLDERS1532_BIN): test_1532_name_folders.c check_1532_wiring.py test_framework
 	$(CC) -std=gnu11 -O1 -w $(FOLDERS1532_INC) -o $(FOLDERS1532_BIN) test_1532_name_folders.c \
 	      $(FOLDERS1532_FAT)/file_system/ff.c $(FOLDERS1532_FAT)/file_system/ffunicode.c
 
+# #1797: the file-system check after a mount must not scan the FAT. The judge
+# is the REAL FatFs (ff.c) on a RAM disk that counts sector reads, mounted by
+# the REAL FATFS_mount(); FATFS_mount/FATFS_getfree/FATFS_fs_type come out of
+# the vendored sys_fs_fat_interface.c and sd_MountedFsIsFat() out of
+# sd_card_manager.c, each checked non-empty and ending at a closing brace. The
+# MOUNT_DISK state is pinned by text: it calls sd_MountedFsIsFat() once and
+# nothing that can scan. ff.c is vendored and compiled without our warnings.
+MOUNT1797_BIN := run_1797_tests
+MOUNT1797_GEN := gen_1797_fatif.h gen_1797_check.h
+MOUNT1797_FAT := ../../firmware/src/config/default/system/fs/fat_fs
+MOUNT1797_FATIF := ../../firmware/src/config/default/system/fs/src/sys_fs_fat_interface.c
+MOUNT1797_SDM := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+$(MOUNT1797_BIN): test_1797_mount_type.c test_framework.h stubs/ff_1532/device.h \
+                  $(MOUNT1797_FATIF) $(MOUNT1797_SDM) \
+                  $(MOUNT1797_FAT)/file_system/ff.c $(MOUNT1797_FAT)/file_system/ffunicode.c \
+                  $(MOUNT1797_FAT)/file_system/ff.h $(MOUNT1797_FAT)/file_system/ffconf.h \
+                  $(MOUNT1797_FAT)/hardware_access/diskio.h $(RECIPES)
+	@tr -d '\r' < $(MOUNT1797_FATIF) \
+	  | awk '/^int FATFS_mount \( uint8_t vol \)/{f=1} /^int FATFS_getfree \(/{f=1} /^uint8_t FATFS_fs_type \(/{f=1} \
+	         f{print} f&&/^\}/{f=0}' > gen_1797_fatif.h
+	@tr -d '\r' < $(MOUNT1797_SDM) \
+	  | awk '/^extern uint8_t FATFS_fs_type\(uint8_t vol\);/{f=1} f{print} f&&/^\}/{exit}' > gen_1797_check.h
+	@for g in $(MOUNT1797_GEN); do \
+	   test -s $$g && tail -1 $$g | grep -qx '}' \
+	    || { echo "ERROR: #1797 extract $$g is empty or does not end at a"; \
+	         echo "       closing brace -- an anchor in the source moved."; \
+	         exit 1; }; \
+	 done
+	@test `grep -cE '^(int FATFS_mount|int FATFS_getfree|uint8_t FATFS_fs_type) \(' gen_1797_fatif.h` -eq 3 \
+	  || { echo "ERROR: gen_1797_fatif.h lacks FATFS_mount/FATFS_getfree/FATFS_fs_type."; exit 1; }
+	@tr -d '\r' < $(MOUNT1797_SDM) \
+	  | awk '/case SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK:/{f=1} \
+	         /case SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK:/{exit} f{print}' > .sd1797_mount.$$$$; \
+	 chk=`grep -c 'sd_MountedFsIsFat(&fsType)' .sd1797_mount.$$$$`; \
+	 scan=`grep -cE 'SYS_FS_DriveSectorGet|f_getfree|FATFS_getclusters|FATFS_getfree' .sd1797_mount.$$$$`; \
+	 logt=`grep -c '(int)fsType);' .sd1797_mount.$$$$`; \
+	 rm -f .sd1797_mount.$$$$; \
+	 test "$$chk" -eq 1 && test "$$scan" -eq 0 && test "$$logt" -eq 1 \
+	  || { echo "ERROR: the MOUNT_DISK state in $(MOUNT1797_SDM) must check the"; \
+	       echo "       file system through sd_MountedFsIsFat(&fsType) exactly once,"; \
+	       echo "       log that type, and call nothing that can scan the FAT."; \
+	       echo "         sd_MountedFsIsFat calls: $$chk (expected 1)"; \
+	       echo "         scanning calls:          $$scan (expected 0)"; \
+	       echo "         logged fsType:           $$logt (expected 1)"; \
+	       exit 1; }
+	$(CC) -std=gnu11 -O1 -w -Istubs/ff_1532 -I$(MOUNT1797_FAT)/file_system -I$(MOUNT1797_FAT)/hardware_access -I. \
+	      -o $(MOUNT1797_BIN) test_1797_mount_type.c \
+	      $(MOUNT1797_FAT)/file_system/ff.c $(MOUNT1797_FAT)/file_system/ffunicode.c
+
 # #1390 r7 (PR #1414 audit r6): no reader can reach a freed AIn queue.
 #
 # Publish, Detach, Size and IsEmpty are spliced verbatim out of AInSample.c.
@@ -10346,7 +10395,7 @@ check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/
 
 run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(MOUNT1797_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap check-1653-digital-only-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -10471,6 +10520,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(FOLDERS1532_BIN)
+	./$(MOUNT1797_BIN)
 	./$(SWAP1390_BIN)
 	./$(STATICQ1727_BIN)
 	./$(STANDBY1353_BIN)
@@ -11113,7 +11163,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STATICQ1727_BIN) gen_1727_pool.c gen_1727_slot.h gen_1727_idx.h gen_1279_slot.h $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(MOUNT1797_BIN) $(MOUNT1797_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STATICQ1727_BIN) gen_1727_pool.c gen_1727_slot.h gen_1727_idx.h gen_1279_slot.h $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

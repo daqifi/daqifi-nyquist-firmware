@@ -5074,6 +5074,20 @@ static void sd_CloseSessionManifest(void) {
     }
 }
 
+/* #1797: is the volume SYS_FS_Mount just mounted FAT16 or FAT32? The type is
+ * the one FatFs stored at that mount (FATFS_mount mounts at once), so this
+ * reads no sector. It used to come from FATFS_getfree(), which reads the whole
+ * FAT first when the card's FSInfo holds no valid free count -- 5.6 s on a
+ * 32 GB card as sold, past STR:START's 5 s wait for the file, so such a card
+ * never recorded. *type is what the unsupported-file-system line reports: 0
+ * for no FAT file system (also exFAT), as before. Declared here, not in a
+ * header, for the reason given at FATFS_getfree_cached() below. */
+extern uint8_t FATFS_fs_type(uint8_t vol);
+static bool sd_MountedFsIsFat(uint8_t *type) {
+    *type = FATFS_fs_type(0U);
+    return (*type == (uint8_t)FS_FAT16) || (*type == (uint8_t)FS_FAT32);
+}
+
 /* #1167: the card's free space, for SYST:STR:STATS? during an SD session.
  *
  * The reading comes ONLY from FatFs's in-RAM free-cluster count, through
@@ -5323,17 +5337,15 @@ void sd_card_manager_ProcessState() {
                     }
                 } else {
                     gSDCardData.remountWaiting = false;   /* #1422 */
-                    /* Mount was successful. Validate filesystem type. */
-                    FATFS *fs = NULL;
-                    uint32_t freeClusters = 0;
-                    if (FATFS_getfree(SD_CARD_MANAGER_DISK_MOUNT_NAME, &freeClusters, &fs) == 0
-                        && fs != NULL
-                        && (fs->fs_type == FS_FAT16 || fs->fs_type == FS_FAT32)) {
+                    /* Mount was successful. Validate filesystem type,
+                     * without a FAT scan (#1797, sd_MountedFsIsFat). */
+                    uint8_t fsType = 0U;
+                    if (sd_MountedFsIsFat(&fsType)) {
                         gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_CURRENT_DRIVE;
                         gSDCardData.discMounted = true;
                     } else {
                         LOG_E("[SD] Unsupported filesystem (type=%d) - reformat as FAT32",
-                              fs ? fs->fs_type : 0);
+                              (int)fsType);
                         /* #613/#616: only the streaming/write arm path may clear
                          * enable; a read-only query must not disarm SD. */
                         if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
