@@ -574,6 +574,21 @@ static const char* lDRV_SDSPI_AbortName(uint8_t cause)
     return (cause < DRV_SDSPI_ABORT_CAUSES) ? gDrvSDSPIAbortName[cause] : "?";
 }
 
+/* 3.11.1: whether a data command's R1 means the card executed it: 0x00, or
+ * erase reset alone (DRV_SDSPI_R1_ERASE_RESET). Any other bit is a refusal, as
+ * before. Logged, since it follows a misframed command the card took for an
+ * erase address. Reads, writes and the detect poll's CMD10 use it; mount
+ * commands keep their own checks (CMD0 resets the sequence anyway). */
+static bool lDRV_SDSPI_R1Executed(uint8_t r1, uint8_t cmd)
+{
+    if (r1 == DRV_SDSPI_R1_ERASE_RESET)
+    {
+        LOG_E("SD: CMD%u R1=0x02 (erase reset): executed", (unsigned)cmd);
+        return true;
+    }
+    return (r1 == 0x00U);
+}
+
 /* Abandon the current read/write attempt, recording why. */
 static void lDRV_SDSPI_IoAbort(DRV_SDSPI_OBJ* dObj, uint8_t cause)
 {
@@ -1024,13 +1039,15 @@ static void lDRV_SDSPI_WriteResyncTasks(DRV_SDSPI_OBJ* dObj)
                 dObj->resyncStage = DRV_SDSPI_RESYNC_STAGE_CMD12_R1;
                 dObj->cmdState = DRV_SDSPI_CMD_RESYNC_STOP;
                 lDRV_SDSPI_WriteResyncRxReset(dObj, 0U, 0U, false);
-                dObj->pCmdResp[0] = ((uint8_t)CMD_VALUE_STOP_TRANSMISSION | DRV_SDSPI_TRANSMIT_SET);
-                dObj->pCmdResp[1] = 0U;
+                /* 3.11.1: the leading 0xFF of every frame (DRV_SDSPI_PACKET_SIZE). */
+                dObj->pCmdResp[0] = 0xFFU;
+                dObj->pCmdResp[1] = ((uint8_t)CMD_VALUE_STOP_TRANSMISSION | DRV_SDSPI_TRANSMIT_SET);
                 dObj->pCmdResp[2] = 0U;
                 dObj->pCmdResp[3] = 0U;
                 dObj->pCmdResp[4] = 0U;
-                dObj->pCmdResp[5] = (uint8_t)((uint8_t)(DRV_SDSPI_Crc7(dObj->pCmdResp, 5U) << 1) | 1U);
-                if (DRV_SDSPI_SPIWrite(dObj, dObj->pCmdResp, 6U) == false)
+                dObj->pCmdResp[5] = 0U;
+                dObj->pCmdResp[6] = (uint8_t)((uint8_t)(DRV_SDSPI_Crc7(&dObj->pCmdResp[1], 5U) << 1) | 1U);
+                if (DRV_SDSPI_SPIWrite(dObj, dObj->pCmdResp, DRV_SDSPI_PACKET_SIZE) == false)
                 {
                     lDRV_SDSPI_WriteResyncEnd(dObj, false);
                 }
@@ -1245,17 +1262,17 @@ static void lDRV_SDSPI_CommandSend
             /* SD card follows big-endian format */
             (void) memcpy((void *)endianArray, (const void *)&address, sizeof(endianArray));
 
-            /* Form the packet */
-            dObj->pCmdResp[0] = ((uint8_t)gDrvSDSPICmdTable[command].commandCode | DRV_SDSPI_TRANSMIT_SET);
-            dObj->pCmdResp[1] = endianArray[3];
-            dObj->pCmdResp[2] = endianArray[2];
-            dObj->pCmdResp[3] = endianArray[1];
-            dObj->pCmdResp[4] = endianArray[0];
+            /* Form the packet: one 0xFF, then the frame, in ONE transfer so
+             * that CS falls before the 0xFF (DRV_SDSPI_PACKET_SIZE). */
+            dObj->pCmdResp[0] = 0xFFU;
+            dObj->pCmdResp[1] = ((uint8_t)gDrvSDSPICmdTable[command].commandCode | DRV_SDSPI_TRANSMIT_SET);
+            dObj->pCmdResp[2] = endianArray[3];
+            dObj->pCmdResp[3] = endianArray[2];
+            dObj->pCmdResp[4] = endianArray[1];
+            dObj->pCmdResp[5] = endianArray[0];
             /* #1217: CRC checking is on from CMD59 onward, so every frame needs
              * its real CRC7 and end bit. */
-            dObj->pCmdResp[5] = (uint8_t)((uint8_t)(DRV_SDSPI_Crc7(dObj->pCmdResp, 5U) << 1) | 1U);
-            /* Dummy data. Only used in case of DRV_SDCARD_STOP_TRANSMISSION */
-            dObj->pCmdResp[6] = 0xFF;
+            dObj->pCmdResp[6] = (uint8_t)((uint8_t)(DRV_SDSPI_Crc7(&dObj->pCmdResp[1], 5U) << 1) | 1U);
 
             dObj->ncrTries = DRV_SDSPI_COMMAND_RESPONSE_TRIES;
 
@@ -1911,7 +1928,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
             /* Change from this state only on completion of command execution */
             if (dObj->cmdState == DRV_SDSPI_CMD_EXEC_IS_COMPLETE)
             {
-                if (dObj->cmdResponse.response1.byte == 0x00U)
+                if (lDRV_SDSPI_R1Executed(dObj->cmdResponse.response1.byte, (uint8_t)CMD_VALUE_SEND_CID))
                 {
                     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT;
                 }
@@ -3017,7 +3034,8 @@ static void lDRV_SDSPI_BufferIOTasks
             lDRV_SDSPI_CommandSend (object, (DRV_SDSPI_COMMANDS)currentBufObj->command, currentBufObj->blockStart);
             if (dObj->cmdState == DRV_SDSPI_CMD_EXEC_IS_COMPLETE)
             {
-                if (dObj->cmdResponse.response1.byte == 0x00U)
+                if (lDRV_SDSPI_R1Executed(dObj->cmdResponse.response1.byte,
+                        (uint8_t)gDrvSDSPICmdTable[currentBufObj->command].commandCode))
                 {
                     dObj->timerFlag = false;
                     /* #1799: the command FSM clocks one byte after R1
@@ -3244,7 +3262,8 @@ static void lDRV_SDSPI_BufferIOTasks
             lDRV_SDSPI_CommandSend (object, (DRV_SDSPI_COMMANDS)currentBufObj->command, currentBufObj->blockStart);
             if (dObj->cmdState == DRV_SDSPI_CMD_EXEC_IS_COMPLETE)
             {
-                if (dObj->cmdResponse.response1.byte == 0x00U)
+                if (lDRV_SDSPI_R1Executed(dObj->cmdResponse.response1.byte,
+                        (uint8_t)gDrvSDSPICmdTable[currentBufObj->command].commandCode))
                 {
                     dObj->taskBufferIOState = DRV_SDSPI_TASK_WRITE_START_TOKEN;
                 }
