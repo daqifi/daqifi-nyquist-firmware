@@ -5598,6 +5598,12 @@ TEST(cmd17_missing_one_clock_is_not_misframed) { missOnRead(1U, 17U, 17U); }
 TEST(cmd17_missing_two_clocks_is_not_misframed) { missOnRead(2U, 17U, 17U); }
 TEST(cmd18_missing_one_clock_is_not_misframed) { missOnRead(1U, 18U, 18U); }
 TEST(cmd18_missing_two_clocks_is_not_misframed) { missOnRead(2U, 18U, 18U); }
+/* CMD12 here ends a CMD18 inside one request, with chip select held, so it
+ * has no chip-select fall before it and the mechanism above cannot reach it on
+ * the bench. These two model a missed clock at the start of the frame for any
+ * other reason; the leading byte covers that too. The protection is for COMMAND
+ * frames only: an R1 or data read in a phase without a held chip select starts
+ * with its own fall, which the leading byte does not cover. */
 TEST(cmd12_missing_one_clock_is_not_misframed) { missOnRead(1U, 18U, 12U); }
 TEST(cmd12_missing_two_clocks_is_not_misframed) { missOnRead(2U, 18U, 12U); }
 
@@ -5633,6 +5639,23 @@ TEST(resend_answered_erase_reset_is_executed_not_refused)
 
 /* Erase reset alone means executed for a write (CRC on and off), a read and the
  * detect poll's CMD10. Fails on 7b0ac421, which refuses it. */
+
+/* The erase-reset line is capped at eight per boot, with a running count. */
+TEST(erase_reset_log_is_capped_per_boot)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(true);
+    fill(data, sizeof(data), 0x7DU);
+    for (unsigned i = 0U; i < 10U; i++)
+    {
+        card.eraseSeq = true;
+        ASSERT_EQ(writeBlocks(48U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    }
+    ASSERT_TRUE(logged("R1=0x02 (erase reset): executed (#8)", NULL));
+    ASSERT_FALSE(logged("(#9)", NULL));
+    ASSERT_TRUE(sectorIs(48U, data));
+}
 static void eraseResetWrite(bool fast)
 {
     uint8_t data[BLOCK];
@@ -5847,6 +5870,7 @@ int main(void)
     RUN(read_answered_erase_reset_returns_the_block);
     RUN(detect_poll_answered_erase_reset_is_not_a_failure);
     RUN(erase_reset_with_another_error_bit_is_still_refused);
+    RUN(erase_reset_log_is_capped_per_boot);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }

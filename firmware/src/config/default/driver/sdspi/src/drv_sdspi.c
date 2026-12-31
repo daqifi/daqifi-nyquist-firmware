@@ -577,13 +577,25 @@ static const char* lDRV_SDSPI_AbortName(uint8_t cause)
 /* 3.11.1: whether a data command's R1 means the card executed it: 0x00, or
  * erase reset alone (DRV_SDSPI_R1_ERASE_RESET). Any other bit is a refusal, as
  * before. Logged, since it follows a misframed command the card took for an
- * erase address. Reads, writes and the detect poll's CMD10 use it; mount
- * commands keep their own checks (CMD0 resets the sequence anyway). */
+ * erase address; at most eight times per boot, with a running count, so a card
+ * that keeps answering it cannot flood the log. Reads, writes and the detect
+ * poll's CMD10 use it. Mount commands keep their own checks: a refusal there is
+ * retried from CMD0. */
+static uint32_t gDrvSDSPIEraseResets = 0U;
+
 static bool lDRV_SDSPI_R1Executed(uint8_t r1, uint8_t cmd)
 {
     if (r1 == DRV_SDSPI_R1_ERASE_RESET)
     {
-        LOG_E("SD: CMD%u R1=0x02 (erase reset): executed", (unsigned)cmd);
+        if (gDrvSDSPIEraseResets < UINT32_MAX)
+        {
+            gDrvSDSPIEraseResets++;
+        }
+        if (gDrvSDSPIEraseResets <= 8U)
+        {
+            LOG_E("SD: CMD%u R1=0x02 (erase reset): executed (#%lu)", (unsigned)cmd,
+                  (unsigned long)gDrvSDSPIEraseResets);
+        }
         return true;
     }
     return (r1 == 0x00U);
