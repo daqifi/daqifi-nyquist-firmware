@@ -153,10 +153,11 @@ use, write to [info@daqifi.com](mailto:info@daqifi.com).
 | [DAQiFi Monitor](https://github.com/daqifi/daqifi-monitor) | Long recordings on the device, collected for you and readable from anywhere (beta) |
 | [DAQiFi Core](https://github.com/daqifi/daqifi-core) | The .NET SDK, and an MCP server for AI assistants |
 | [DAQiFi Python](https://github.com/daqifi/daqifi-python-core) | The Python library, with notebooks, Home Assistant and Node-RED |
-| [DAQiFi for LabVIEW](https://github.com/daqifi/daqifi-labview) | VIs for LabVIEW |
+| [DAQiFi for LabVIEW](https://github.com/daqifi/daqifi-labview) | A module for the Python Node, and VIs |
+| [DAQiFi for MATLAB](https://github.com/daqifi/daqifi-matlab) | A MATLAB package to read, record and stream, and to open recordings (beta) |
 | **Nyquist Firmware** (this repository) | The firmware that runs on every Nyquist |
 | [Nyquist Hardware](https://github.com/daqifi/daqifi-nyquist-hardware) | Open schematics |
 
 ---
 
-Made by [DAQiFi](https://daqifi.com/) · [Contact](https://daqifi.com/contact) · [Business Source License 1.1](LICENSE)
+Made by [DAQiFi](https://daqifi.com/) · [Contact](https://daqifi.com/contact-us/) · [Business Source License 1.1](LICENSE)
