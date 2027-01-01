@@ -53,7 +53,7 @@ void test1217_DriverReset(void)
     }
     /* #1706: its log cap is per boot, and each case is a boot. */
     gDrvSDSPIDataTimeoutLogs = 0U;
-    /* 3.11.1: the erase-reset log cap is per boot too. */
+    /* #1819: the erase-reset log cap is per boot too. */
     gDrvSDSPIEraseResets = 0U;
 }
 

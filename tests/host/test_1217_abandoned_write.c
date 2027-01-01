@@ -133,7 +133,7 @@ static struct {
     unsigned readCmds;
     unsigned readStops;         /* CMD12s that ended a CMD18 (answered R1 0) */
 
-    /* 3.11.1 misframe model. missBits[c]: the card misses the first N clocks of
+    /* #1819 misframe model. missBits[c]: the card misses the first N clocks of
      * the transfer that carries command c's frame (missTimes[c] such frames;
      * 0 means 1), as the bench card missed the first clocks after CS fell. It
      * then bit-searches for the start bit, so a frame that lost its first bits
@@ -262,7 +262,7 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
         return; /* only CMD12 is heard */
     }
 
-    /* 3.11.1: the erase sequence (v9.10, 4.3.5). */
+    /* #1819: the erase sequence (v9.10, 4.3.5). */
     if ((cmd == 32U) || (cmd == 33U))
     {
         card.eraseSeq = true;
@@ -311,7 +311,7 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
         case 8U:
             if (!card.idle)
             {
-                cardR1(0x04U);   /* 3.11.1: CMD8 after init (a misframed CMD18) */
+                cardR1(0x04U);   /* #1819: CMD8 after init (a misframed CMD18) */
                 break;
             }
             cardR1(0x01U);
@@ -666,7 +666,7 @@ static uint8_t cardClock(uint8_t mosi)
         /* idle */
     }
 
-    /* 3.11.1: a reply on a grid replyShift bits behind the host's. */
+    /* #1819: a reply on a grid replyShift bits behind the host's. */
     const uint8_t raw = miso;
     if (card.replyShift != 0U)
     {
@@ -1049,7 +1049,7 @@ bool DRV_SPI_IsExclusiveHolder(DRV_HANDLE h)
 static void spiRun(void);
 static unsigned gUnsupervisedRuns; /* #1337: SD transfers clocked after their abort */
 
-/* 3.11.1: the command a write transfer frames, or -1: six bytes from the
+/* #1819: the command a write transfer frames, or -1: six bytes from the
  * command byte (7b0ac421), or one 0xFF and then those six (the fix). The model
  * recognises both, so one test file runs on either driver. */
 static int frameCmdOf(bool isRead, const uint8_t* b, size_t n)
@@ -1317,7 +1317,7 @@ void DRV_SPI_ReadTransferAdd(DRV_HANDLE h, void* buf, size_t n, DRV_SPI_TRANSFER
 
 static void spiClock(Xfer* x)
 {
-    /* 3.11.1: the card misses the first clocks of this frame's transfer. With
+    /* #1819: the card misses the first clocks of this frame's transfer. With
      * missPastLead the miss starts at the command byte itself, past any
      * leading 0xFF, to reach the erase-reset path on either driver. */
     const int fc = frameCmdOf(x->isRead, x->buf, x->n);
@@ -5492,7 +5492,7 @@ TEST(read_on_a_byte_addressed_card_returns_the_addressed_blocks)
     ASSERT_BYTES(buf + BLOCK, card.sector[21], BLOCK);
 }
 
-/* ---- 3.11.1: misframed commands (a card that misses the first clocks) ------ */
+/* ---- #1819: misframed commands (a card that misses the first clocks) ------ */
 
 /* Every command frame is one transfer that starts with 0xFF: with the card
  * missing nothing, init, writes, a read and detect polls all work, and no frame

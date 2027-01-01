@@ -574,7 +574,7 @@ static const char* lDRV_SDSPI_AbortName(uint8_t cause)
     return (cause < DRV_SDSPI_ABORT_CAUSES) ? gDrvSDSPIAbortName[cause] : "?";
 }
 
-/* 3.11.1: whether a data command's R1 means the card executed it: 0x00, or
+/* #1819: whether a data command's R1 means the card executed it: 0x00, or
  * erase reset alone (DRV_SDSPI_R1_ERASE_RESET). Any other bit is a refusal, as
  * before. Logged, since it follows a misframed command the card took for an
  * erase address; at most eight times per boot, with a running count, so a card
@@ -1051,7 +1051,7 @@ static void lDRV_SDSPI_WriteResyncTasks(DRV_SDSPI_OBJ* dObj)
                 dObj->resyncStage = DRV_SDSPI_RESYNC_STAGE_CMD12_R1;
                 dObj->cmdState = DRV_SDSPI_CMD_RESYNC_STOP;
                 lDRV_SDSPI_WriteResyncRxReset(dObj, 0U, 0U, false);
-                /* 3.11.1: the leading 0xFF of every frame (DRV_SDSPI_PACKET_SIZE). */
+                /* #1819: the leading 0xFF of every frame (DRV_SDSPI_PACKET_SIZE). */
                 dObj->pCmdResp[0] = 0xFFU;
                 dObj->pCmdResp[1] = ((uint8_t)CMD_VALUE_STOP_TRANSMISSION | DRV_SDSPI_TRANSMIT_SET);
                 dObj->pCmdResp[2] = 0U;
