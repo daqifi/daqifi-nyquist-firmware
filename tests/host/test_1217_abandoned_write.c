@@ -139,9 +139,13 @@ static struct {
      * then bit-searches for the start bit, so a frame that lost its first bits
      * is read as ANOTHER command. replyFollowsFrame: a reply comes on the
      * parsed frame's own grid, so a frame that started k bits into a byte is
-     * answered k bits late. eraseSeq: a CMD32/33 was taken; the next other
-     * command (not CMD13) answers with erase reset (0x02) and IS executed (SD
-     * Physical Layer Simplified Specification v9.10, 4.3.5). */
+     * answered k bits late. eraseSeq: an erase sequence is open; the next
+     * command outside it (not CMD13) answers with erase reset (0x02) and IS
+     * executed. eraseStage: 1 after CMD32, 2 after CMD33. An erase command out
+     * of that order (CMD32 twice, CMD33 or CMD38 too early) answers with erase
+     * sequence error (0x10) and resets the whole sequence, and only CMD38 at
+     * stage 2 erases (SD Physical Layer Simplified Specification v9.10,
+     * 4.3.5). */
     uint8_t missBits[64];
     uint8_t missTimes[64];
     unsigned skipBits;
@@ -150,6 +154,7 @@ static struct {
     unsigned curBit, frameStartBit, replyShift;
     uint8_t prevRaw;
     bool eraseSeq;
+    uint8_t eraseStage;
     uint8_t r1Or;
     unsigned erases;
 
@@ -262,20 +267,31 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
         return; /* only CMD12 is heard */
     }
 
-    /* #1819: the erase sequence (v9.10, 4.3.5). */
-    if ((cmd == 32U) || (cmd == 33U))
+    /* #1819: the erase sequence (v9.10, 4.3.5): CMD32, CMD33, CMD38 in that
+     * order. One out of order sets ERASE_SEQ_ERROR and resets the sequence. */
+    if ((cmd == 32U) || (cmd == 33U) || (cmd == 38U))
     {
-        card.eraseSeq = true;
-        cardR1(0x00U);
-        return;
-    }
-    if (cmd == 38U)
-    {
-        if (card.eraseSeq)
+        const uint8_t want = (cmd == 32U) ? 0U : ((cmd == 33U) ? 1U : 2U);
+        const uint8_t have = card.eraseSeq ? card.eraseStage : 0U;
+
+        if ((have != want) || ((cmd == 32U) && card.eraseSeq))
+        {
+            card.eraseSeq = false;
+            card.eraseStage = 0U;
+            cardR1(0x10U);
+            return;
+        }
+        if (cmd == 38U)
         {
             card.erases++;   /* would erase: every test asserts it never does */
+            card.eraseSeq = false;
+            card.eraseStage = 0U;
         }
-        card.eraseSeq = false;
+        else
+        {
+            card.eraseSeq = true;
+            card.eraseStage = (uint8_t)(want + 1U);
+        }
         cardR1(0x00U);
         return;
     }
@@ -284,6 +300,7 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
         /* An out-of-sequence command clears the sequence and is executed.
          * Illegal commands (CMD4 in SPI mode, CMD36/37, CMD63) change nothing. */
         card.eraseSeq = false;
+        card.eraseStage = 0U;
         card.r1Or = 0x02U;
     }
 
@@ -5537,6 +5554,7 @@ static void assertNoMisframe(unsigned c8Before)
     ASSERT_EQ(cmdCount(36), 0);
     ASSERT_EQ(cmdCount(4), 0);
     ASSERT_EQ(cmdCount(8), (int)c8Before);
+    ASSERT_EQ(cmdCount(38), 0);
     ASSERT_EQ(card.erases, 0U);
 }
 
@@ -5628,6 +5646,44 @@ TEST(model_reply_grid_follows_a_restarted_start_bit)
     ASSERT_EQ(card.replyShift, 3U);
 }
 
+/* The model's R1 to one command sent straight to it (CRC off, so no CRC7). */
+static uint8_t modelR1(uint8_t cmd, uint32_t arg)
+{
+    card.outHead = 0U;
+    card.outCount = 0U;
+    cardCommand(cmd, arg, 0U);
+    ASSERT_TRUE(card.outCount >= 1U);
+    return card.out[(card.outHead + card.outCount - 1U) % OUT_QUEUE];
+}
+
+/* v9.10, 4.3.5: an erase command out of order sets ERASE_SEQ_ERROR (0x10) and
+ * resets the whole sequence, so a second CMD32 leaves nothing open and the next
+ * command has no erase reset, and CMD38 erases only after CMD32 then CMD33. */
+TEST(model_erase_commands_out_of_order_are_a_sequence_error)
+{
+    bootCard();
+    switchCrcMode(false);
+
+    ASSERT_EQ(modelR1(32U, 10U), 0x00U);
+    ASSERT_EQ(modelR1(38U, 0U), 0x10U);        /* CMD33 missing */
+    ASSERT_FALSE(card.eraseSeq);
+    ASSERT_EQ(card.erases, 0U);
+
+    ASSERT_EQ(modelR1(32U, 10U), 0x00U);
+    ASSERT_EQ(modelR1(32U, 10U), 0x10U);       /* CMD32 twice */
+    ASSERT_FALSE(card.eraseSeq);
+    ASSERT_EQ(card.r1Or, 0U);                  /* no erase reset pending */
+
+    ASSERT_EQ(modelR1(33U, 11U), 0x10U);       /* CMD33 first */
+    ASSERT_FALSE(card.eraseSeq);
+
+    ASSERT_EQ(modelR1(32U, 10U), 0x00U);
+    ASSERT_EQ(modelR1(33U, 11U), 0x00U);
+    ASSERT_EQ(modelR1(38U, 0U), 0x00U);        /* in order: the one real erase */
+    ASSERT_EQ(card.erases, 1U);
+    ASSERT_FALSE(card.eraseSeq);
+}
+
 /* The field sequence, with the miss reaching the command byte whatever leads
  * it: CMD24 is read as CMD32 (R1 0xC0, two bits late), the driver resyncs
  * (its filler is read as CMD63, illegal), and the re-sent CMD24 answers 0x02,
@@ -5653,6 +5709,30 @@ TEST(resend_answered_erase_reset_is_executed_not_refused)
     ASSERT_TRUE(logged("CMD24 R1=0x02", NULL));
     ASSERT_EQ((unsigned)cmdCount(EV_BLOCK_PROGRAMMED) - prog, 1U);
     ASSERT_TRUE(sectorIs(44U, data));
+    ASSERT_EQ(card.erases, 0U);
+    ASSERT_FALSE(card.eraseSeq);
+    assertCardHealthy(45U);
+}
+
+/* The same miss on two sends in a row: the second CMD32 is out of the erase
+ * order, so the card answers ERASE_SEQUENCE_ERROR and resets the sequence
+ * (v9.10, 4.3.5). The next clean send then gets a plain 0x00, no erase reset,
+ * and the write still lands once with nothing erased. */
+TEST(two_misframes_in_a_row_still_land_the_write_once)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(true);
+    const unsigned prog = (unsigned)cmdCount(EV_BLOCK_PROGRAMMED);
+    fill(data, sizeof(data), 0x7EU);
+    card.missPastLead = true;
+    card.missBits[24] = 2U;
+    card.missTimes[24] = 2U;
+    ASSERT_EQ(writeBlocks(44U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(cmdCount(32), 2);              /* the premise: both sends misframed */
+    ASSERT_EQ((unsigned)cmdCount(EV_BLOCK_PROGRAMMED) - prog, 1U);
+    ASSERT_TRUE(sectorIs(44U, data));
+    ASSERT_EQ(cmdCount(38), 0);
     ASSERT_EQ(card.erases, 0U);
     ASSERT_FALSE(card.eraseSeq);
     assertCardHealthy(45U);
@@ -5886,6 +5966,8 @@ int main(void)
     RUN(cmd12_missing_one_clock_is_not_misframed);
     RUN(cmd12_missing_two_clocks_is_not_misframed);
     RUN(model_reply_grid_follows_a_restarted_start_bit);
+    RUN(model_erase_commands_out_of_order_are_a_sequence_error);
+    RUN(two_misframes_in_a_row_still_land_the_write_once);
     RUN(resend_answered_erase_reset_is_executed_not_refused);
     RUN(write_answered_erase_reset_is_executed_crc_on);
     RUN(write_answered_erase_reset_is_executed_crc_off);
