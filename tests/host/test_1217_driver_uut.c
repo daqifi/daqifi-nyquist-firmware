@@ -53,8 +53,12 @@ void test1217_DriverReset(void)
     }
     /* #1706: its log cap is per boot, and each case is a boot. */
     gDrvSDSPIDataTimeoutLogs = 0U;
-    /* #1819: the erase-reset log cap is per boot too. */
+    /* #1819: the erase-reset log cap is per boot too. Guarded so this file
+     * still builds against a driver without #1819 (README: the pair builds
+     * against the unfixed driver). */
+#ifdef DRV_SDSPI_R1_ERASE_RESET
     gDrvSDSPIEraseResets = 0U;
+#endif
 }
 
 bool test1217_InResync(void)

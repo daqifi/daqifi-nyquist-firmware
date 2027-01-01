@@ -540,9 +540,11 @@ static void cardBit(unsigned bit)
             card.frameBits++;
             if ((card.frameBits == 2U) && (bit == 0U))
             {
-                /* Not 0b01: still a start bit in the second position. */
+                /* Not 0b01: this zero is the start bit, one bit later, so the
+                 * reply grid moves with it (#1819). */
                 card.frameBits = 1U;
                 card.frame = 0U;
+                card.frameStartBit = card.curBit;
                 return;
             }
             if (card.frameBits == 48U)
@@ -5607,6 +5609,25 @@ TEST(cmd18_missing_two_clocks_is_not_misframed) { missOnRead(2U, 18U, 18U); }
 TEST(cmd12_missing_one_clock_is_not_misframed) { missOnRead(1U, 18U, 12U); }
 TEST(cmd12_missing_two_clocks_is_not_misframed) { missOnRead(2U, 18U, 12U); }
 
+/* The model itself: when the card's start-bit search restarts on a second zero
+ * (0x4C after two missed clocks reads 0, 0, ...), the reply grid follows the
+ * start bit it kept, not the one it dropped. Two missed clocks of 4C 00 00 00
+ * 00 61 FF put the start bit at bit 3, so the parsed CMD32 replies 3 bits late. */
+TEST(model_reply_grid_follows_a_restarted_start_bit)
+{
+    static const uint8_t frame[] = { 0x4CU, 0x00U, 0x00U, 0x00U, 0x00U, 0x61U, 0xFFU };
+
+    misframeBoot(true);
+    const int c32 = cmdCount(32);
+    card.skipBits = 2U;
+    for (unsigned i = 0U; i < sizeof(frame); i++)
+    {
+        (void) cardClock(frame[i]);
+    }
+    ASSERT_EQ(cmdCount(32) - c32, 1);   /* the premise: parsed as CMD32 */
+    ASSERT_EQ(card.replyShift, 3U);
+}
+
 /* The field sequence, with the miss reaching the command byte whatever leads
  * it: CMD24 is read as CMD32 (R1 0xC0, two bits late), the driver resyncs
  * (its filler is read as CMD63, illegal), and the re-sent CMD24 answers 0x02,
@@ -5864,6 +5885,7 @@ int main(void)
     RUN(cmd18_missing_two_clocks_is_not_misframed);
     RUN(cmd12_missing_one_clock_is_not_misframed);
     RUN(cmd12_missing_two_clocks_is_not_misframed);
+    RUN(model_reply_grid_follows_a_restarted_start_bit);
     RUN(resend_answered_erase_reset_is_executed_not_refused);
     RUN(write_answered_erase_reset_is_executed_crc_on);
     RUN(write_answered_erase_reset_is_executed_crc_off);
