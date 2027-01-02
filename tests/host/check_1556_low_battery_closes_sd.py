@@ -15,6 +15,9 @@ the state they settle in. "Dips" is a battery that falls under 3.0 V only while
 the 5 V and 10 V rails load it: the second reading, taken with them off, is fine
 again, so the board must not shut down.
 
+A shutdown also releases the MCU's own hold on the 3.3 V supply, as Power_Down()
+does. Without that the board stays awake in standby and drains the empty battery.
+
 Usage:  check_1556_low_battery_closes_sd.py <PowerApi.c>
         check_1556_low_battery_closes_sd.py --self-test <PowerApi.c>
 """
@@ -42,7 +45,7 @@ typedef struct {
     bool autoExtPowerEnabled, battVoltageValid, shutdownNotified;
     int16_t chargePct;
 } Data;
-typedef struct { bool EN_5_10V_Val, EN_12V_Val, EN_Vref_Val; } Rails;
+typedef struct { bool EN_3_3V_Val, EN_5_10V_Val, EN_12V_Val, EN_Vref_Val; } Rails;
 static Data data_, *pData = &data_;
 static Rails rails_, *pWriteVariables = &rails_;
 static int finished, railsAtFinish;
@@ -86,7 +89,7 @@ int main(void) {
                                 .autoExtPowerEnabled = autoUp,
                                 .battVoltageValid = known, .chargePct = (int16_t)pct[p] };
                 data_.BQ24297Data.status.pgStat = usb;
-                rails_ = (Rails){ !down, false, true };
+                rails_ = (Rails){ true, !down, false, true };
                 batt = b;
                 finished = 0;
                 now_ += 10000;
@@ -104,11 +107,13 @@ int main(void) {
                                                                         : POWERED_UP_EXT_DOWN;
                 bool off = want == STANDBY;
                 if (data_.powerState != want || finished != off || (off && !railsAtFinish)
-                        || rails_.EN_5_10V_Val != (want == POWERED_UP) || (off && rails_.EN_Vref_Val)) {
+                        || rails_.EN_5_10V_Val != (want == POWERED_UP) || (off && rails_.EN_Vref_Val)
+                        || rails_.EN_3_3V_Val != !off) {
                     printf("USB %d, battery %s, %d %%, auto %d, POW 1 pending %d, from %s: "
-                           "ends in %s, expected %s, stream finished %d time(s)\n", usb, BATT[b],
+                           "ends in %s, expected %s, stream finished %d time(s), "
+                           "3.3 V hold %d\n", usb, BATT[b],
                            pct[p], autoUp, ask, NAME[down ? POWERED_UP_EXT_DOWN : POWERED_UP],
-                           NAME[data_.powerState], NAME[want], finished);
+                           NAME[data_.powerState], NAME[want], finished, rails_.EN_3_3V_Val);
                     bad = 1;
                 }
             }
@@ -128,6 +133,7 @@ MUTANTS = (
      'pData->powerState = STANDBY;'),
     ('shuts down on one dip, without a second reading',
      'Power_UpdateStatusIfNeeded(1000, &lastExtDownUpdate);', ';'),
+    ('the 3.3 V hold is kept, as before the fix', 'pWriteVariables->EN_3_3V_Val = false;', ''),
 )
 
 
