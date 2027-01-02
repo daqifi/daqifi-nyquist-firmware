@@ -278,11 +278,14 @@ run_mutant bypass_stop_token PIN \
                 dObj->pCmdResp[0] = DRV_SDSPI_DATA_STOP_TRAN_TOKEN;" \
 "                dObj->pCmdResp[0] = DRV_SDSPI_DATA_STOP_TRAN_TOKEN;"
 
-# M17: the CMD12 frame is staged without the helper (CMD25 only).
+# M17: the CMD12 frame is staged without the helper (CMD25 only). Since #1819
+# the frame starts with its leading 0xFF, so the anchor spans that comment.
 run_mutant bypass_cmd12 PIN \
 "                lDRV_SDSPI_WriteResyncRxReset(dObj, 0U, 0U, false);
-                dObj->pCmdResp[0] = ((uint8_t)CMD_VALUE_STOP_TRANSMISSION | DRV_SDSPI_TRANSMIT_SET);" \
-"                dObj->pCmdResp[0] = ((uint8_t)CMD_VALUE_STOP_TRANSMISSION | DRV_SDSPI_TRANSMIT_SET);"
+                /* #1819: the leading 0xFF of every frame (DRV_SDSPI_PACKET_SIZE). */
+                dObj->pCmdResp[0] = 0xFFU;" \
+"                /* #1819: the leading 0xFF of every frame (DRV_SDSPI_PACKET_SIZE). */
+                dObj->pCmdResp[0] = 0xFFU;"
 
 # ---- r5: attribution ----
 

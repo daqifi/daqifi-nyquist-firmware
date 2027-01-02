@@ -133,6 +133,31 @@ static struct {
     unsigned readCmds;
     unsigned readStops;         /* CMD12s that ended a CMD18 (answered R1 0) */
 
+    /* #1819 misframe model. missBits[c]: the card misses the first N clocks of
+     * the transfer that carries command c's frame (missTimes[c] such frames;
+     * 0 means 1), as the bench card missed the first clocks after CS fell. It
+     * then bit-searches for the start bit, so a frame that lost its first bits
+     * is read as ANOTHER command. replyFollowsFrame: a reply comes on the
+     * parsed frame's own grid, so a frame that started k bits into a byte is
+     * answered k bits late. eraseSeq: an erase sequence is open; the next
+     * command outside it (not CMD13) answers with erase reset (0x02) and IS
+     * executed. eraseStage: 1 after CMD32, 2 after CMD33. An erase command out
+     * of that order (CMD32 twice, CMD33 or CMD38 too early) answers with erase
+     * sequence error (0x10) and resets the whole sequence, and only CMD38 at
+     * stage 2 erases (SD Physical Layer Simplified Specification v9.10,
+     * 4.3.5). */
+    uint8_t missBits[64];
+    uint8_t missTimes[64];
+    unsigned skipBits;
+    bool missPastLead;
+    bool replyFollowsFrame;
+    unsigned curBit, frameStartBit, replyShift;
+    uint8_t prevRaw;
+    bool eraseSeq;
+    uint8_t eraseStage;
+    uint8_t r1Or;
+    unsigned erases;
+
     int events[EVENT_LOG];
     unsigned eventCount;
 } card;
@@ -161,7 +186,8 @@ static void cardOut(uint8_t b)
 static void cardR1(uint8_t r1)
 {
     cardOut(0xFF);
-    cardOut(r1);
+    cardOut((uint8_t)(r1 | card.r1Or));
+    card.r1Or = 0U;
 }
 
 /* Spec-shaped and independent of drv_sdspi_crc.h, so the card checks the driver
@@ -241,6 +267,43 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
         return; /* only CMD12 is heard */
     }
 
+    /* #1819: the erase sequence (v9.10, 4.3.5): CMD32, CMD33, CMD38 in that
+     * order. One out of order sets ERASE_SEQ_ERROR and resets the sequence. */
+    if ((cmd == 32U) || (cmd == 33U) || (cmd == 38U))
+    {
+        const uint8_t want = (cmd == 32U) ? 0U : ((cmd == 33U) ? 1U : 2U);
+        const uint8_t have = card.eraseSeq ? card.eraseStage : 0U;
+
+        if ((have != want) || ((cmd == 32U) && card.eraseSeq))
+        {
+            card.eraseSeq = false;
+            card.eraseStage = 0U;
+            cardR1(0x10U);
+            return;
+        }
+        if (cmd == 38U)
+        {
+            card.erases++;   /* would erase: every test asserts it never does */
+            card.eraseSeq = false;
+            card.eraseStage = 0U;
+        }
+        else
+        {
+            card.eraseSeq = true;
+            card.eraseStage = (uint8_t)(want + 1U);
+        }
+        cardR1(0x00U);
+        return;
+    }
+    if (card.eraseSeq && (cmd != 13U) && !((cmd >= 36U) && (cmd <= 37U)) && (cmd != 63U) && (cmd != 4U))
+    {
+        /* An out-of-sequence command clears the sequence and is executed.
+         * Illegal commands (CMD4 in SPI mode, CMD36/37, CMD63) change nothing. */
+        card.eraseSeq = false;
+        card.eraseStage = 0U;
+        card.r1Or = 0x02U;
+    }
+
     if (nextIsApp && (cmd == 41U))
     {
         nextIsApp = false;
@@ -263,6 +326,11 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
             cardR1(0x01U);
             break;
         case 8U:
+            if (!card.idle)
+            {
+                cardR1(0x04U);   /* #1819: CMD8 after init (a misframed CMD18) */
+                break;
+            }
             cardR1(0x01U);
             cardOut(0x00U);
             cardOut(0x00U);
@@ -481,13 +549,19 @@ static void cardBit(unsigned bit)
             {
                 return;
             }
+            if (card.frameBits == 0U)
+            {
+                card.frameStartBit = card.curBit;
+            }
             card.frame = (card.frame << 1) | bit;
             card.frameBits++;
             if ((card.frameBits == 2U) && (bit == 0U))
             {
-                /* Not 0b01: still a start bit in the second position. */
+                /* Not 0b01: this zero is the start bit, one bit later, so the
+                 * reply grid moves with it (#1819). */
                 card.frameBits = 1U;
                 card.frame = 0U;
+                card.frameStartBit = card.curBit;
                 return;
             }
             if (card.frameBits == 48U)
@@ -497,6 +571,10 @@ static void cardBit(unsigned bit)
                 const uint8_t crc = (uint8_t)((card.frame >> 1) & 0x7FU);
                 card.frameBits = 0U;
                 card.frame = 0U;
+                if (card.replyFollowsFrame)
+                {
+                    card.replyShift = card.frameStartBit;
+                }
                 cardCommand(cmd, arg, crc);
             }
             break;
@@ -607,8 +685,22 @@ static uint8_t cardClock(uint8_t mosi)
         /* idle */
     }
 
+    /* #1819: a reply on a grid replyShift bits behind the host's. */
+    const uint8_t raw = miso;
+    if (card.replyShift != 0U)
+    {
+        miso = (uint8_t)((card.prevRaw << (8U - card.replyShift)) | (raw >> card.replyShift));
+    }
+    card.prevRaw = raw;
+
     for (int b = 7; b >= 0; b--)
     {
+        if (card.skipBits > 0U)
+        {
+            card.skipBits--;   /* a clock the card missed */
+            continue;
+        }
+        card.curBit = (unsigned)(7 - b);
         cardBit((mosi >> b) & 1U);
     }
     return miso;
@@ -976,8 +1068,31 @@ bool DRV_SPI_IsExclusiveHolder(DRV_HANDLE h)
 static void spiRun(void);
 static unsigned gUnsupervisedRuns; /* #1337: SD transfers clocked after their abort */
 
+/* #1819: the command a write transfer frames, or -1: six bytes from the
+ * command byte (7b0ac421), or one 0xFF and then those six (the fix). The model
+ * recognises both, so one test file runs on either driver. */
+static int frameCmdOf(bool isRead, const uint8_t* b, size_t n)
+{
+    if (isRead)
+    {
+        return -1;
+    }
+    if ((n == 6U) && ((b[0] & 0xC0U) == 0x40U))
+    {
+        return b[0] & 0x3F;
+    }
+    if ((n == 7U) && (b[0] == 0xFFU) && ((b[1] & 0xC0U) == 0x40U))
+    {
+        return b[1] & 0x3F;
+    }
+    return -1;
+}
+
+static unsigned gFramesSent, gFramesLed;   /* frames, and those with a leading 0xFF */
+
 static void spiAdd(bool isRead, void* buf, size_t n, DRV_SPI_TRANSFER_HANDLE* out, bool noCs, uint8_t* rx)
 {
+    const int fcmd = frameCmdOf(isRead, (const uint8_t*)buf, n);
     bool corrupt = false;
     bool stuck = false;
     size_t deliver = n;
@@ -1055,8 +1170,9 @@ static void spiAdd(bool isRead, void* buf, size_t n, DRV_SPI_TRANSFER_HANDLE* ou
 
     if ((gFault.action != FAULT_NONE) &&
             ((gFault.isRead < 0) || (gFault.isRead == (isRead ? 1 : 0))) &&
-            ((gFault.len < 0) || ((size_t)gFault.len == n)) &&
-            ((gFault.firstByte < 0) || (!isRead && (((uint8_t*)buf)[0] == (uint8_t)gFault.firstByte))) &&
+            ((gFault.len < 0) || ((size_t)gFault.len == n) || ((fcmd >= 0) && (gFault.len == 6))) &&
+            ((gFault.firstByte < 0) || (!isRead && ((((uint8_t*)buf)[0] == (uint8_t)gFault.firstByte) ||
+                ((fcmd >= 0) && ((0x40 | fcmd) == gFault.firstByte))))) &&
             ((gFault.afterCmd < 0) || (gFault.afterCmd == gLastFrameCmd)) &&
             !(gFault.exceptResync && test1217_InResync()) &&
             !(gFault.exceptNoCs && noCs) &&
@@ -1091,9 +1207,14 @@ static void spiAdd(bool isRead, void* buf, size_t n, DRV_SPI_TRANSFER_HANDLE* ou
         }
     }
 
-    if (!isRead && (n == 6U) && ((((uint8_t*)buf)[0] & 0xC0U) == 0x40U))
+    if (fcmd >= 0)
     {
-        gLastFrameCmd = ((uint8_t*)buf)[0] & 0x3FU;
+        gLastFrameCmd = fcmd;
+        gFramesSent++;
+        if (n == 7U)
+        {
+            gFramesLed++;
+        }
     }
 
     gNextHandle++;
@@ -1215,6 +1336,22 @@ void DRV_SPI_ReadTransferAdd(DRV_HANDLE h, void* buf, size_t n, DRV_SPI_TRANSFER
 
 static void spiClock(Xfer* x)
 {
+    /* #1819: the card misses the first clocks of this frame's transfer. With
+     * missPastLead the miss starts at the command byte itself, past any
+     * leading 0xFF, to reach the erase-reset path on either driver. */
+    const int fc = frameCmdOf(x->isRead, x->buf, x->n);
+    if ((fc >= 0) && (card.missBits[fc] > 0U) && (!gCsHigh || card.ignoresCs))
+    {
+        card.skipBits = card.missBits[fc] + (card.missPastLead ? (8U * (unsigned)(x->n - 6U)) : 0U);
+        if (card.missTimes[fc] > 1U)
+        {
+            card.missTimes[fc]--;
+        }
+        else
+        {
+            card.missBits[fc] = 0U;
+        }
+    }
     for (size_t i = 0U; i < x->n; i++)
     {
         const bool selected = !gCsHigh;
@@ -1489,6 +1626,8 @@ static bool gUseDriverDefault;
 static void resetAll(void)
 {
     memset(&card, 0, sizeof(card));
+    card.prevRaw = 0xFFU;
+    gFramesSent = gFramesLed = 0U;
     card.nextWriteR1 = -1;
     card.programBusy = 3U;
     card.diesOnMultiReject = true;
@@ -5372,6 +5511,320 @@ TEST(read_on_a_byte_addressed_card_returns_the_addressed_blocks)
     ASSERT_BYTES(buf + BLOCK, card.sector[21], BLOCK);
 }
 
+/* ---- #1819: misframed commands (a card that misses the first clocks) ------ */
+
+/* Every command frame is one transfer that starts with 0xFF: with the card
+ * missing nothing, init, writes, a read and detect polls all work, and no frame
+ * goes out without its leading byte. Fails on 7b0ac421 (6-byte frames). */
+TEST(every_frame_has_a_leading_ff_and_a_card_that_misses_nothing_works)
+{
+    uint8_t data[3U * BLOCK];
+    uint8_t back[BLOCK];
+
+    bootTok();
+    fill(data, sizeof(data), 0x61U);
+    ASSERT_EQ(writeBlocks(20U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(writeBlocks(21U, data, 3U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(readN(21U, back, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(back, &data[0], BLOCK);
+    card.readModel = false;
+    passes(3000U);   /* detect polls */
+    printf("    frames %u, with a leading 0xFF %u\n", gFramesSent, gFramesLed);
+    ASSERT_TRUE(gFramesSent > 10U);
+    ASSERT_EQ(gFramesLed, gFramesSent);
+    ASSERT_EQ(cmdCount(EV_BAD_CRC7), 0);
+    ASSERT_TRUE(DRV_SDSPI_IsAttached(gHandle));
+}
+
+static void misframeBoot(bool fast)
+{
+    bootCard();
+    if (fast)
+    {
+        switchCrcMode(false);
+    }
+    card.replyFollowsFrame = true;
+}
+
+/* Nothing the bench saw as a misframe reaches the card: no CMD32 / CMD36 /
+ * CMD4 / CMD8 parsed from our frames, no erase, and the data lands once. */
+static void assertNoMisframe(unsigned c8Before)
+{
+    ASSERT_EQ(cmdCount(32), 0);
+    ASSERT_EQ(cmdCount(36), 0);
+    ASSERT_EQ(cmdCount(4), 0);
+    ASSERT_EQ(cmdCount(8), (int)c8Before);
+    ASSERT_EQ(cmdCount(38), 0);
+    ASSERT_EQ(card.erases, 0U);
+}
+
+static void missOnWrite(unsigned bits, unsigned cmd, uint32_t n)
+{
+    uint8_t data[3U * BLOCK];
+
+    misframeBoot(true);
+    const unsigned c8 = (unsigned)cmdCount(8);
+    const unsigned c = (unsigned)cmdCount((int)cmd);
+    const unsigned prog = (unsigned)cmdCount(EV_BLOCK_PROGRAMMED);
+    fill(data, sizeof(data), (uint8_t)(0x70U + bits + cmd));
+    card.missBits[cmd] = (uint8_t)bits;
+    ASSERT_EQ(writeBlocks(40U, data, n), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(card.missBits[cmd], 0U);   /* the premise: the miss was applied */
+    assertNoMisframe(c8);
+    ASSERT_EQ((unsigned)cmdCount((int)cmd) - c, 1U);  /* no re-send */
+    ASSERT_EQ((unsigned)cmdCount(EV_BLOCK_PROGRAMMED) - prog, n);
+    for (uint32_t i = 0U; i < n; i++)
+    {
+        ASSERT_TRUE(sectorIs(40U + i, &data[i * BLOCK]));
+    }
+    ASSERT_FALSE(logged("re-sending", NULL));
+}
+
+TEST(cmd24_missing_one_clock_is_not_misframed) { missOnWrite(1U, 24U, 1U); }
+TEST(cmd24_missing_two_clocks_is_not_misframed) { missOnWrite(2U, 24U, 1U); }
+TEST(cmd25_missing_one_clock_is_not_misframed) { missOnWrite(1U, 25U, 3U); }
+TEST(cmd25_missing_two_clocks_is_not_misframed) { missOnWrite(2U, 25U, 3U); }
+
+static void missOnRead(unsigned bits, unsigned cmd, unsigned missCmd)
+{
+    uint8_t back[3U * BLOCK];
+    const uint32_t n = (cmd == 18U) ? 3U : 1U;
+
+    misframeBoot(false);
+    card.readModel = true;
+    card.readCmds = 0U;
+    for (uint32_t i = 0U; i < n; i++)
+    {
+        tokSector(22U + i);
+        card.sector[22U + i][5] = (uint8_t)i;
+    }
+    const unsigned c8 = (unsigned)cmdCount(8);
+    card.missBits[missCmd] = (uint8_t)bits;
+    ASSERT_EQ(readN(22U, back, n), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(card.missBits[missCmd], 0U);   /* the premise */
+    assertNoMisframe(c8);
+    ASSERT_EQ(card.readCmds, 1U);
+    for (uint32_t i = 0U; i < n; i++)
+    {
+        ASSERT_BYTES(&back[i * BLOCK], card.sector[22U + i], BLOCK);
+    }
+    if (cmd == 18U)
+    {
+        ASSERT_EQ(card.readStops, 1U);
+    }
+}
+
+TEST(cmd17_missing_one_clock_is_not_misframed) { missOnRead(1U, 17U, 17U); }
+TEST(cmd17_missing_two_clocks_is_not_misframed) { missOnRead(2U, 17U, 17U); }
+TEST(cmd18_missing_one_clock_is_not_misframed) { missOnRead(1U, 18U, 18U); }
+TEST(cmd18_missing_two_clocks_is_not_misframed) { missOnRead(2U, 18U, 18U); }
+/* CMD12 here ends a CMD18 inside one request, with chip select held, so it
+ * has no chip-select fall before it and the mechanism above cannot reach it on
+ * the bench. These two model a missed clock at the start of the frame for any
+ * other reason; the leading byte covers that too. The protection is for COMMAND
+ * frames only: an R1 or data read in a phase without a held chip select starts
+ * with its own fall, which the leading byte does not cover. */
+TEST(cmd12_missing_one_clock_is_not_misframed) { missOnRead(1U, 18U, 12U); }
+TEST(cmd12_missing_two_clocks_is_not_misframed) { missOnRead(2U, 18U, 12U); }
+
+/* The model itself: when the card's start-bit search restarts on a second zero
+ * (0x4C after two missed clocks reads 0, 0, ...), the reply grid follows the
+ * start bit it kept, not the one it dropped. Two missed clocks of 4C 00 00 00
+ * 00 61 FF put the start bit at bit 3, so the parsed CMD32 replies 3 bits late. */
+TEST(model_reply_grid_follows_a_restarted_start_bit)
+{
+    static const uint8_t frame[] = { 0x4CU, 0x00U, 0x00U, 0x00U, 0x00U, 0x61U, 0xFFU };
+
+    misframeBoot(true);
+    const int c32 = cmdCount(32);
+    card.skipBits = 2U;
+    for (unsigned i = 0U; i < sizeof(frame); i++)
+    {
+        (void) cardClock(frame[i]);
+    }
+    ASSERT_EQ(cmdCount(32) - c32, 1);   /* the premise: parsed as CMD32 */
+    ASSERT_EQ(card.replyShift, 3U);
+}
+
+/* The model's R1 to one command sent straight to it (CRC off, so no CRC7). */
+static uint8_t modelR1(uint8_t cmd, uint32_t arg)
+{
+    card.outHead = 0U;
+    card.outCount = 0U;
+    cardCommand(cmd, arg, 0U);
+    ASSERT_TRUE(card.outCount >= 1U);
+    return card.out[(card.outHead + card.outCount - 1U) % OUT_QUEUE];
+}
+
+/* v9.10, 4.3.5: an erase command out of order sets ERASE_SEQ_ERROR (0x10) and
+ * resets the whole sequence, so a second CMD32 leaves nothing open and the next
+ * command has no erase reset, and CMD38 erases only after CMD32 then CMD33. */
+TEST(model_erase_commands_out_of_order_are_a_sequence_error)
+{
+    bootCard();
+    switchCrcMode(false);
+
+    ASSERT_EQ(modelR1(32U, 10U), 0x00U);
+    ASSERT_EQ(modelR1(38U, 0U), 0x10U);        /* CMD33 missing */
+    ASSERT_FALSE(card.eraseSeq);
+    ASSERT_EQ(card.erases, 0U);
+
+    ASSERT_EQ(modelR1(32U, 10U), 0x00U);
+    ASSERT_EQ(modelR1(32U, 10U), 0x10U);       /* CMD32 twice */
+    ASSERT_FALSE(card.eraseSeq);
+    ASSERT_EQ(card.r1Or, 0U);                  /* no erase reset pending */
+
+    ASSERT_EQ(modelR1(33U, 11U), 0x10U);       /* CMD33 first */
+    ASSERT_FALSE(card.eraseSeq);
+
+    ASSERT_EQ(modelR1(32U, 10U), 0x00U);
+    ASSERT_EQ(modelR1(33U, 11U), 0x00U);
+    ASSERT_EQ(modelR1(38U, 0U), 0x00U);        /* in order: the one real erase */
+    ASSERT_EQ(card.erases, 1U);
+    ASSERT_FALSE(card.eraseSeq);
+}
+
+/* The field sequence, with the miss reaching the command byte whatever leads
+ * it: CMD24 is read as CMD32 (R1 0xC0, two bits late), the driver resyncs
+ * (its filler is read as CMD63, illegal), and the re-sent CMD24 answers 0x02,
+ * erase reset: the card EXECUTED it and waits for data. Taken as accepted the
+ * write lands with that re-send, nothing else is programmed and nothing is
+ * erased. 7b0ac421 calls 0x02 refused: resync 2's filler block is programmed
+ * into the sector of a card that was waiting, and the request needs another
+ * re-send or fails, as on the bench. */
+TEST(resend_answered_erase_reset_is_executed_not_refused)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(true);
+    const unsigned c24 = (unsigned)cmdCount(24);
+    const unsigned prog = (unsigned)cmdCount(EV_BLOCK_PROGRAMMED);
+    fill(data, sizeof(data), 0x7AU);
+    card.missPastLead = true;
+    card.missBits[24] = 2U;
+    ASSERT_EQ(writeBlocks(44U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(cmdCount(32), 1);              /* the premise: the misframe happened */
+    ASSERT_TRUE(logged("R1=0xC0", NULL));    /* ... and read as the bench read it */
+    ASSERT_EQ((unsigned)cmdCount(24) - c24, 1U);  /* the one re-send, executed */
+    ASSERT_TRUE(logged("CMD24 R1=0x02", NULL));
+    ASSERT_EQ((unsigned)cmdCount(EV_BLOCK_PROGRAMMED) - prog, 1U);
+    ASSERT_TRUE(sectorIs(44U, data));
+    ASSERT_EQ(card.erases, 0U);
+    ASSERT_FALSE(card.eraseSeq);
+    assertCardHealthy(45U);
+}
+
+/* The same miss on two sends in a row: the second CMD32 is out of the erase
+ * order, so the card answers ERASE_SEQUENCE_ERROR and resets the sequence
+ * (v9.10, 4.3.5). The next clean send then gets a plain 0x00, no erase reset,
+ * and the write still lands once with nothing erased. */
+TEST(two_misframes_in_a_row_still_land_the_write_once)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(true);
+    const unsigned prog = (unsigned)cmdCount(EV_BLOCK_PROGRAMMED);
+    fill(data, sizeof(data), 0x7EU);
+    card.missPastLead = true;
+    card.missBits[24] = 2U;
+    card.missTimes[24] = 2U;
+    ASSERT_EQ(writeBlocks(44U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(cmdCount(32), 2);              /* the premise: both sends misframed */
+    ASSERT_EQ((unsigned)cmdCount(EV_BLOCK_PROGRAMMED) - prog, 1U);
+    ASSERT_TRUE(sectorIs(44U, data));
+    ASSERT_EQ(cmdCount(38), 0);
+    ASSERT_EQ(card.erases, 0U);
+    ASSERT_FALSE(card.eraseSeq);
+    assertCardHealthy(45U);
+}
+
+/* Erase reset alone means executed for a write (CRC on and off), a read and the
+ * detect poll's CMD10. Fails on 7b0ac421, which refuses it. */
+
+/* The erase-reset line is capped at eight per boot, with a running count. */
+TEST(erase_reset_log_is_capped_per_boot)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(true);
+    fill(data, sizeof(data), 0x7DU);
+    for (unsigned i = 0U; i < 10U; i++)
+    {
+        card.eraseSeq = true;
+        ASSERT_EQ(writeBlocks(48U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    }
+    ASSERT_TRUE(logged("R1=0x02 (erase reset): executed (#8)", NULL));
+    ASSERT_FALSE(logged("(#9)", NULL));
+    ASSERT_TRUE(sectorIs(48U, data));
+}
+static void eraseResetWrite(bool fast)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(fast);
+    const unsigned c24 = (unsigned)cmdCount(24);
+    const unsigned prog = (unsigned)cmdCount(EV_BLOCK_PROGRAMMED);
+    fill(data, sizeof(data), 0x7BU);
+    card.eraseSeq = true;
+    ASSERT_EQ(writeBlocks(46U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_FALSE(card.eraseSeq);
+    ASSERT_EQ((unsigned)cmdCount(24) - c24, 1U);
+    ASSERT_EQ((unsigned)cmdCount(EV_BLOCK_PROGRAMMED) - prog, 1U);
+    ASSERT_TRUE(sectorIs(46U, data));
+    ASSERT_FALSE(logged("re-sending", NULL));
+}
+
+TEST(write_answered_erase_reset_is_executed_crc_on) { eraseResetWrite(false); }
+TEST(write_answered_erase_reset_is_executed_crc_off) { eraseResetWrite(true); }
+
+TEST(read_answered_erase_reset_returns_the_block)
+{
+    uint8_t back[BLOCK];
+
+    misframeBoot(false);
+    card.readModel = true;
+    card.readCmds = 0U;
+    tokSector(23U);
+    card.eraseSeq = true;
+    ASSERT_EQ(readN(23U, back, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_FALSE(card.eraseSeq);
+    ASSERT_EQ(card.readCmds, 1U);
+    ASSERT_BYTES(back, card.sector[23], BLOCK);
+}
+
+TEST(detect_poll_answered_erase_reset_is_not_a_failure)
+{
+    DRV_SDSPI_DETECT_STATS before;
+    DRV_SDSPI_DETECT_STATS after;
+
+    misframeBoot(false);
+    DRV_SDSPI_GetDetectStats(0, &before);
+    card.eraseSeq = true;
+    for (unsigned i = 0U; (i < 3000U) && card.eraseSeq; i++)
+    {
+        pass();
+    }
+    ASSERT_FALSE(card.eraseSeq);             /* the premise: a poll's CMD10 took it */
+    passes(50U);
+    DRV_SDSPI_GetDetectStats(0, &after);
+    ASSERT_EQ(after.fails, before.fails);
+    ASSERT_TRUE(DRV_SDSPI_IsAttached(gHandle));
+}
+
+/* Any other bit with erase reset is still a refusal: 0x06 (illegal + erase
+ * reset) is refused and re-sent, as before. */
+TEST(erase_reset_with_another_error_bit_is_still_refused)
+{
+    uint8_t data[BLOCK];
+
+    misframeBoot(true);
+    fill(data, sizeof(data), 0x7CU);
+    card.nextWriteR1 = 0x06;
+    ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(logged("re-sending", "R1=0x06"));
+    ASSERT_TRUE(sectorIs(47U, data));
+}
+
 int main(void)
 {
     if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
@@ -5501,6 +5954,27 @@ int main(void)
     RUN(every_sd_phase_opens_with_a_deselected_clock);
     RUN(lost_phase_opening_clock_is_bounded_counted_and_recovered);
     RUN(opening_clock_late_behind_a_slow_winc_transfer_lets_the_request_proceed);
+    RUN(every_frame_has_a_leading_ff_and_a_card_that_misses_nothing_works);
+    RUN(cmd24_missing_one_clock_is_not_misframed);
+    RUN(cmd24_missing_two_clocks_is_not_misframed);
+    RUN(cmd25_missing_one_clock_is_not_misframed);
+    RUN(cmd25_missing_two_clocks_is_not_misframed);
+    RUN(cmd17_missing_one_clock_is_not_misframed);
+    RUN(cmd17_missing_two_clocks_is_not_misframed);
+    RUN(cmd18_missing_one_clock_is_not_misframed);
+    RUN(cmd18_missing_two_clocks_is_not_misframed);
+    RUN(cmd12_missing_one_clock_is_not_misframed);
+    RUN(cmd12_missing_two_clocks_is_not_misframed);
+    RUN(model_reply_grid_follows_a_restarted_start_bit);
+    RUN(model_erase_commands_out_of_order_are_a_sequence_error);
+    RUN(two_misframes_in_a_row_still_land_the_write_once);
+    RUN(resend_answered_erase_reset_is_executed_not_refused);
+    RUN(write_answered_erase_reset_is_executed_crc_on);
+    RUN(write_answered_erase_reset_is_executed_crc_off);
+    RUN(read_answered_erase_reset_returns_the_block);
+    RUN(detect_poll_answered_erase_reset_is_not_a_failure);
+    RUN(erase_reset_with_another_error_bit_is_still_refused);
+    RUN(erase_reset_log_is_capped_per_boot);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }

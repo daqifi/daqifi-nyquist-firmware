@@ -443,7 +443,19 @@
     None.
 */
 
-#define DRV_SDSPI_PACKET_SIZE                       6
+/* #1819: one 0xFF with CS low, then the 6-byte command frame (its format:
+   SD Physical Layer Simplified Specification v9.10, 7.3.1.1; the leading byte is
+   ours, the spec does not require it). A card that misses the first
+   clocks after CS falls then loses idle bits, not the frame's start bit; missing
+   two, it found its start bit two bits late and parsed another command (CMD24
+   as CMD32, CMD25 as CMD36), answered two bits late (R1 0xC0 / 0xC1). Linux
+   mmc_spi_command_send sends the same leading all-ones byte. */
+#define DRV_SDSPI_PACKET_SIZE                       7
+
+/* #1819: an R1 with only erase reset set. The card cleared an erase sequence
+   (a CMD32 it parsed from a misframed command) and EXECUTED this command
+   (v9.10, 4.3.5: "reset the erase sequence and execute the last command"). */
+#define DRV_SDSPI_R1_ERASE_RESET                    (0x02U)
 
 
 // *****************************************************************************
